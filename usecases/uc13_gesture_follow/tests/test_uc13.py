@@ -21,9 +21,20 @@ temporal, nunca al repo.
        --probar-inclinacion, dry-run, --log
     8. repetición del control nuevo sobre los metrics.csv reales de hoy
 
-Uso, dentro de la caja (no necesita mediapipe ni YOLO; tarda ~3 min):
+Uso, dentro de la caja (no necesita mediapipe ni YOLO; tarda ~5 min):
 
     python3 usecases/uc13_gesture_follow/tests/test_uc13.py
+
+Rapido mientras se trabaja (secciones 1-6, 7b y 8 + los casos elegidos de la 7):
+
+    python3 usecases/uc13_gesture_follow/tests/test_uc13.py --casos I2,CX
+    python3 usecases/uc13_gesture_follow/tests/test_uc13.py --sin-7      # ~7 s
+    python3 usecases/uc13_gesture_follow/tests/test_uc13.py --lista
+
+Bateria completa en paralelo (cada caso de la 7 en su proceso, ~80 s; antes de
+subir a main):
+
+    python3 usecases/uc13_gesture_follow/tests/correr_uc13.py
 
 O desde fuera, sin red y con el repo en solo lectura:
 
@@ -35,6 +46,7 @@ Sale con código 0 si todo pasa y 1 si algo falla.
 """
 from __future__ import annotations
 
+import base64
 import builtins
 import copy
 import csv
@@ -60,10 +72,43 @@ sys.path.insert(0, str(UC.parents[1] / "src"))
 
 TMP = Path(tempfile.mkdtemp(prefix="uc13_tests_"))
 
+# Casos de la seccion 7 (main() en tiempo real: ~300 s de los ~310 s).
+# Las secciones 1-6, 7b y 8 tardan ~7 s y van siempre (definen lo que usa la 7).
+#   --casos I2,CX   solo esos casos de la 7       --sin-7   ninguno
+#   --lista         nombres de los casos           (sin nada: todos, como antes)
+# Batería completa en paralelo (~80 s): tests/correr_uc13.py
+CASOS_7 = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "I2", "J", "J2", "J3", "J4", "K",
+           "L", "M", "N", "P", "Q", "S", "O", "OB", "CX", "AV"]
+_args = sys.argv[1:]
+if "--lista" in _args:
+    print(" ".join(CASOS_7))
+    sys.exit(0)
+ELEGIDOS: set[str] | None = None
+if "--sin-7" in _args:
+    ELEGIDOS = set()
+elif "--casos" in _args:
+    ELEGIDOS = {c.strip() for c in _args[_args.index("--casos") + 1].split(",") if c.strip()}
+    desconocidos = ELEGIDOS - set(CASOS_7)
+    if desconocidos:
+        print(f"casos desconocidos: {sorted(desconocidos)}. Hay: {' '.join(CASOS_7)}")
+        sys.exit(2)
+CORRIDOS: list[str] = []
+
+
+def corre_caso(nombre: str) -> bool:
+    """¿Se corre este caso de la seccion 7?"""
+    if ELEGIDOS is None or nombre in ELEGIDOS:
+        CORRIDOS.append(nombre)
+        return True
+    return False
+
 from perception import pose as P  # noqa: E402
 from perception.personas import Persona, elegir  # noqa: E402
 from control import seguimiento as S  # noqa: E402
 from control import inclinacion as I  # noqa: E402
+
+sys.path.insert(0, str(UC / "eval"))
+import measure  # noqa: E402
 
 CFG = yaml.safe_load((UC / "configs" / "gesture_follow.yaml").read_text())
 G = CFG["gestos"]
@@ -628,6 +673,11 @@ class SportFalso:
     # BalanceStand, los Euler devuelven 0 pero el cuerpo no se mueve.
     balances_sin_efecto = 0
     euler_sin_efecto = False
+    # Hipotesis del log 2026-12-01T091921: tras StopMove, el siguiente
+    # BalanceStand no tiene efecto (siguiendo, los reintentos no inclinaban).
+    stopmove_anula = False
+    hello_codigo = 0           # 3104 = la respuesta no llega a tiempo
+    recto_retardo_s = 0.0      # la IMU tarda esto en volver a 0 tras Euler 0
 
     def __init__(self):
         N_SPORT["n"] += 1
@@ -647,7 +697,11 @@ class SportFalso:
         SportFalso.euler_sin_efecto = SportFalso.balances_sin_efecto > 0
         SportFalso.balances_sin_efecto = max(0, SportFalso.balances_sin_efecto - 1)
         return 0
-    def StopMove(self): self._r("StopMove"); return 0
+    def StopMove(self):
+        self._r("StopMove")
+        if SportFalso.stopmove_anula:
+            SportFalso.balances_sin_efecto = max(1, SportFalso.balances_sin_efecto)
+        return 0
     def StandDown(self): self._r("StandDown"); self._set(0.07); return 0
     def RiseSit(self):
         self._r("RiseSit")
@@ -657,7 +711,7 @@ class SportFalso:
     def Hello(self):
         self._r("Hello"); self._set(0.275)
         threading.Timer(0.2, self._set, (0.31,)).start()
-        return 0
+        return SportFalso.hello_codigo
     def Move(self, vx, vy, wz): self._r("Move", vx, vy, wz); return 0
     euler_codigo = 0         # 3203 = el robot no implementa Euler
     # Modelo de la IMU de rt/lowstate para --probar-inclinacion (apagado por
@@ -676,7 +730,15 @@ class SportFalso:
         if time.monotonic() >= SportFalso.ignorar_hasta:
             SportFalso.hist_euler.append((time.monotonic(), p))
         if not SportFalso.imu_muerta and not SportFalso.euler_sin_efecto:
-            SportFalso.pitch = p
+            if p == 0.0 and SportFalso.recto_retardo_s > 0 and SportFalso.pitch != 0.0:
+                if not getattr(SportFalso, "_t_recto", None):
+                    SportFalso._t_recto = threading.Timer(
+                        SportFalso.recto_retardo_s,
+                        lambda: (setattr(SportFalso, "pitch", 0.0),
+                                 setattr(SportFalso, "_t_recto", None)))
+                    SportFalso._t_recto.start()
+            else:
+                SportFalso.pitch = p
         return 0
     def Sit(self): self._r("Sit"); return 0
     def GetApiVersion(self): return "1.0.0.1"
@@ -703,21 +765,67 @@ class EvitarFalso:
     """ObstaclesAvoidClient falso. Move se registra en REG como "Move" (las
     invariantes de Move valen igual) y todo en OA_REG."""
     fallar = 0               # codigo que devuelve SwitchSet(True) (0 = ok)
+    fallar_cierre = 0        # codigo de UseRemoteCommandFromApi(False) (3104: sin conexion)
     previo = False
+    encendido = False        # lo que devuelve SwitchGet
 
     def SwitchGet(self):
-        OA_REG.append(("SwitchGet", ())); return 0, EvitarFalso.previo
+        OA_REG.append(("SwitchGet", ())); return 0, EvitarFalso.encendido
     def SwitchSet(self, on):
         OA_REG.append(("SwitchSet", (on,)))
-        return EvitarFalso.fallar if on else 0
+        codigo = EvitarFalso.fallar if on else 0
+        if codigo == 0:
+            EvitarFalso.encendido = bool(on)
+        return codigo
     def UseRemoteCommandFromApi(self, on):
-        OA_REG.append(("UseRemoteCommandFromApi", (on,))); return 0
+        OA_REG.append(("UseRemoteCommandFromApi", (on,)))
+        return 0 if on else EvitarFalso.fallar_cierre
     def Move(self, vx, vy, wz):
         OA_REG.append(("Move", (vx, vy, wz)))
         REG.append((time.monotonic(), "Move", (vx, vy, wz))); return 0
 
 
 GF.crear_evitar_obstaculos = lambda t: EvitarFalso()
+
+# --- aviso_listo: luz (vui) y audiohub falsos --------------------------------
+import aviso_listo as AL  # noqa: E402
+
+AV_REG: list[tuple[float, str, object]] = []
+
+
+class VuiFalso:
+    brillo = 3
+
+    def GetBrightness(self):
+        AV_REG.append((time.monotonic(), "GetBrightness", None)); return 0, VuiFalso.brillo
+    def SetBrightness(self, nivel):
+        AV_REG.append((time.monotonic(), "SetBrightness", nivel)); return 0
+
+
+class AudioFalso:
+    """Guarda lo subido y lo devuelve en la lista con el formato de la app
+    (claves en mayusculas, dentro de "audio_list")."""
+    subidos: dict[str, bytes] = {}
+    trozos: dict[str, list[str]] = {}
+
+    def llamar(self, api, p):
+        AV_REG.append((time.monotonic(), f"audio_{api}", p))
+        if api == AL.API_LISTA:
+            lista = [{"UNIQUE_ID": f"id-{n}", "CUSTOM_NAME": n} for n in AudioFalso.subidos]
+            return 0, json.dumps({"audio_list": lista})
+        if api == AL.API_SUBIR:
+            t = AudioFalso.trozos.setdefault(p["file_name"], [])
+            t.append(p["block_content"])
+            if p["current_block_index"] == p["total_block_number"]:
+                AudioFalso.subidos[p["file_name"]] = base64.b64decode("".join(t))
+            return 0, "{}"
+        if api == AL.API_REPRODUCIR:
+            return 0, "{}"
+        return 3203, None
+
+
+AL.crear_vui = lambda t: VuiFalso()
+AL.crear_audiohub = lambda t: AudioFalso()
 
 conf = GF.Confirmador({"dos_manos": 3, "mano": 3, "cruzados": 3, "t": 3}, True)
 r = [conf.paso(P.DOS, True) for _ in range(3)]
@@ -881,15 +989,21 @@ print("\n== 7. main() por el camino real con robot falso ==")
 FPS = 15.0
 
 
+CORTE_IMG = {"desde": None, "hasta": None}   # corte de imagen temporal
+
+
 class CamaraFalsa:
     def __init__(self, n, congelar_desde=None):
         self.n, self.t0, self.congelar_desde = n, time.monotonic(), congelar_desde
         self.i_actual, self.actual = -1, None
 
     def leer(self):
-        i = int((time.monotonic() - self.t0) * FPS)
+        ahora = time.monotonic()
+        i = int((ahora - self.t0) * FPS)
         if self.congelar_desde is not None:
             i = min(i, self.congelar_desde)
+        if CORTE_IMG["desde"] is not None and CORTE_IMG["desde"] <= ahora < CORTE_IMG["hasta"]:
+            return self.actual                 # corte: la misma imagen (no hay nueva)
         if i != self.i_actual:
             self.i_actual = i
             self.actual = np.random.default_rng(i).integers(0, 255, (360, 640, 3), dtype=np.uint8)
@@ -908,6 +1022,10 @@ def guion_a_frames(guion):
     for g, seg, d, lat in guion:
         out += [(g, d, lat)] * int(round(seg * FPS))
     return out
+
+
+BRAZOS_ARRIBA = ("dos_manos", "mano", "t", "saludo", "saludo_d")
+YOLO_BRAZOS = {"factor": 1.0}      # > 1: la caja de YOLO crece con los brazos arriba
 
 
 def ejecutar_main(guion, altura=0.31, congelar_desde=None, estado_cfg=None,
@@ -930,9 +1048,14 @@ def ejecutar_main(guion, altura=0.31, congelar_desde=None, estado_cfg=None,
             g, d, lat = actual()
             if g is None:
                 return P.Pose(visible=False)
+            # Como la camara: mas lejos, esqueleto mas pequeño; lat mueve x.
+            # (Solo neutro/auto: los gestos se prueban con el tamaño fijo.)
+            esc = dict(a=0.06 * tam_de(d) / tam_de(2.0), cx=0.5 + 0.5 * lat) if d else {}
             if g == "auto":
                 nariz = 0.02 + 0.01 * grados_arriba()
-                p = esqueleto("neutro", hy=nariz + 0.045)
+                p = esqueleto("neutro", hy=nariz + 0.045, **esc)
+            elif g == "neutro":
+                p = esqueleto("neutro", **esc)
             elif g in ("saludo", "saludo_d"):
                 # Fase por el número de fotograma: oscila a 2 Hz.
                 p = esqueleto_saludo(cam.i_actual / FPS, lado="d" if g == "saludo_d" else "i")
@@ -949,13 +1072,19 @@ def ejecutar_main(guion, altura=0.31, congelar_desde=None, estado_cfg=None,
             if d is None:
                 return Persona(visible=False)
             # Como la camara real: mas cerca de ~1.3 m tam satura (caja cortada).
-            return Persona(visible=True, lateral=lat, tam=min(tam_de(d), D.tam_sat), ms=5.0)
+            tam = tam_de(d)
+            # Brazos arriba: la caja de YOLO crece por arriba (2026-12-01).
+            if g in BRAZOS_ARRIBA:
+                tam *= YOLO_BRAZOS["factor"]
+            return Persona(visible=True, lateral=lat, tam=min(tam, D.tam_sat), ms=5.0)
 
     P.DetectorGestos = DetectorFalso
     GF.crear_personas = lambda cfg: YoloFalso()
     SportFalso.altura, SportFalso.rechazar = altura, False
     SportFalso.pitch, SportFalso.imu_muerta = 0.0, False
     SportFalso.balances_sin_efecto, SportFalso.euler_sin_efecto = 0, False
+    SportFalso.stopmove_anula, SportFalso.hello_codigo = False, 0
+    SportFalso.recto_retardo_s, SportFalso._t_recto = 0.0, None
     REG.clear()
     N_SPORT["n"] = 0
     est = EstadoFalso(CE)
@@ -1044,465 +1173,690 @@ def comprobar_invariantes(reg, out, bucle=True):
 LEJOS, CERCA = 3.0, 1.1
 
 # --- A. interruptor sin rebote ---------------------------------------------
-guion = [("neutro", 0.5, LEJOS, 0.0), ("dos_manos", 4.0, LEJOS, 0.0),
-         ("neutro", 1.0, LEJOS, 0.0), ("dos_manos", 1.3, LEJOS, 0.0), ("neutro", 1.0, LEJOS, 0.0)]
-codigo, out, reg = ejecutar_main(guion)
-check(out.count("-> seguir") == 1 and out.count("-> parar") == 1,
-      f"A: seguir {out.count('-> seguir')}, parar {out.count('-> parar')}")
-mv = moves(reg)
-check(mv and max(a[0] for _, a in mv) >= 0.25, "A: no avanza")
-print(f"  A. dos manos 4 s: seguir 1 vez, parar al repetir tras bajar los brazos; "
-      f"vx max {max(a[0] for _, a in mv):.2f}")
+if corre_caso("A"):
+    guion = [("neutro", 0.5, LEJOS, 0.0), ("dos_manos", 4.0, LEJOS, 0.0),
+             ("neutro", 1.0, LEJOS, 0.0), ("dos_manos", 1.3, LEJOS, 0.0), ("neutro", 1.0, LEJOS, 0.0)]
+    codigo, out, reg = ejecutar_main(guion)
+    check(out.count("-> seguir") == 1 and out.count("-> parar") == 1,
+          f"A: seguir {out.count('-> seguir')}, parar {out.count('-> parar')}")
+    mv = moves(reg)
+    check(mv and max(a[0] for _, a in mv) >= 0.25, "A: no avanza")
+    print(f"  A. dos manos 4 s: seguir 1 vez, parar al repetir tras bajar los brazos; "
+          f"vx max {max(a[0] for _, a in mv):.2f}")
 
 # --- B. parar NO espera al cooldown -----------------------------------------
-guion = [("dos_manos", 1.3, 2.0, 0.0), ("neutro", 0.4, 2.0, 0.0),
-         ("t", 1.3, 2.0, 0.0), ("neutro", 0.5, 2.0, 0.0)]
-codigo, out, reg = ejecutar_main(guion, cfg_extra={"acciones": {"cooldown_s": 30.0}})
-check(out.count("-> parar") == 1, "B: la T no para durante el cooldown")
-print("  B. con cooldown 30 s la T para igualmente")
+if corre_caso("B"):
+    guion = [("dos_manos", 1.3, 2.0, 0.0), ("neutro", 0.4, 2.0, 0.0),
+             ("t", 1.3, 2.0, 0.0), ("neutro", 0.5, 2.0, 0.0)]
+    codigo, out, reg = ejecutar_main(guion, cfg_extra={"acciones": {"cooldown_s": 30.0}})
+    check(out.count("-> parar") == 1, "B: la T no para durante el cooldown")
+    print("  B. con cooldown 30 s la T para igualmente")
 
 # --- C. gesto pendiente durante el cooldown ---------------------------------
-# Tumbado: una mano (levanta) y, SIN bajar los brazos, dos manos: se confirma
-# durante el cooldown, queda pendiente y se ejecuta al acabar.
-guion = [("mano_i", 1.3, 2.0, 0.0), ("dos_manos", 3.5, 2.0, 0.0), ("neutro", 0.5, 2.0, 0.0)]
-codigo, out, reg = ejecutar_main(guion, altura=0.07,
-                                 cfg_extra={"acciones": {"cooldown_s": 2.0}})
-t_lev = next(t for t, n, _ in reg if n == "BalanceStand")
-check("pendiente" in out and out.count("-> seguir") == 1, "C: no queda pendiente o no se ejecuta")
-lineas = out.splitlines()
-i_seg = next(i for i, l in enumerate(lineas) if "-> seguir" in l)
-t_seg = float(lineas[i_seg].split("[")[1].split("s]")[0])
-check(t_seg >= t_lev + 2.0 - 0.15, f"C: seguir antes de acabar el cooldown ({t_seg:.2f} vs {t_lev + 2:.2f})")
-check(out.count("-> parar") == 0, "C: dos manos mantenido rebota tras seguir")
-print(f"  C. dos manos durante el cooldown: pendiente y se ejecuta a los {t_seg - t_lev:.1f} s "
-      "de levantarse, sin bajar los brazos; mantenido no rebota")
+if corre_caso("C"):
+    # Tumbado: una mano (levanta) y, SIN bajar los brazos, dos manos: se confirma
+    # durante el cooldown, queda pendiente y se ejecuta al acabar.
+    guion = [("mano_i", 1.3, 2.0, 0.0), ("dos_manos", 3.5, 2.0, 0.0), ("neutro", 0.5, 2.0, 0.0)]
+    codigo, out, reg = ejecutar_main(guion, altura=0.07,
+                                     cfg_extra={"acciones": {"cooldown_s": 2.0}})
+    t_lev = next(t for t, n, _ in reg if n == "BalanceStand")
+    check("pendiente" in out and out.count("-> seguir") == 1, "C: no queda pendiente o no se ejecuta")
+    lineas = out.splitlines()
+    i_seg = next(i for i, l in enumerate(lineas) if "-> seguir" in l)
+    t_seg = float(lineas[i_seg].split("[")[1].split("s]")[0])
+    check(t_seg >= t_lev + 2.0 - 0.15, f"C: seguir antes de acabar el cooldown ({t_seg:.2f} vs {t_lev + 2:.2f})")
+    check(out.count("-> parar") == 0, "C: dos manos mantenido rebota tras seguir")
+    print(f"  C. dos manos durante el cooldown: pendiente y se ejecuta a los {t_seg - t_lev:.1f} s "
+          "de levantarse, sin bajar los brazos; mantenido no rebota")
 
 # --- D. pérdida de la persona; cabeza fuera NO es pérdida ----------------------
-guion = [("dos_manos", 1.3, LEJOS, 0.0), (None, 2.5, LEJOS, 0.0),     # sin cabeza: sigue
-         (None, 1.5, None, 0.0), (None, 2.0, LEJOS, 0.0), (None, 7.0, None, 0.0)]
-codigo, out, reg = ejecutar_main(guion)
-mv = moves(reg)
-sin_cabeza = [a for t, a in mv if 1.6 < t < 3.8]
-check(sin_cabeza and max(a[0] for a in sin_cabeza) > 0 and "PAUSADO" not in out.split("persona perdida")[0],
-      "D: sin cabeza lo trata como perdida")
-t_p1 = 3.8
-cero = next((t for t, a in mv if t > t_p1 and a == (0.0, 0.0, 0.0)), None)
-check(cero is not None and cero - t_p1 <= 0.5 + 0.2, f"D: velocidad 0 tarde: {cero}")
-check("persona recuperada" in out, "D: no recupera")
-t_p2 = 3.8 + 1.5 + 2.0
-t_stop = next((t for t, n, _ in reg if n == "StopMove" and t > t_p2), None)
-check(t_stop is not None and 4.8 <= t_stop - t_p2 <= 5.8, f"D: deja de seguir a {t_stop}")
-print(f"  D. sin cabeza (solo YOLO) sigue andando; sin persona: velocidad 0 a los "
-      f"{cero - t_p1:.2f} s, recupera, y deja de seguir a los {t_stop - t_p2:.1f} s")
+if corre_caso("D"):
+    guion = [("dos_manos", 1.3, LEJOS, 0.0), (None, 2.5, LEJOS, 0.0),     # sin cabeza: sigue
+             (None, 1.5, None, 0.0), (None, 2.0, LEJOS, 0.0), (None, 7.0, None, 0.0)]
+    codigo, out, reg = ejecutar_main(guion)
+    mv = moves(reg)
+    sin_cabeza = [a for t, a in mv if 1.6 < t < 3.8]
+    check(sin_cabeza and max(a[0] for a in sin_cabeza) > 0 and "PAUSADO" not in out.split("persona perdida")[0],
+          "D: sin cabeza lo trata como perdida")
+    t_p1 = 3.8
+    cero = next((t for t, a in mv if t > t_p1 and a == (0.0, 0.0, 0.0)), None)
+    check(cero is not None and cero - t_p1 <= 0.5 + 0.2, f"D: velocidad 0 tarde: {cero}")
+    check("persona recuperada" in out, "D: no recupera")
+    t_p2 = 3.8 + 1.5 + 2.0
+    t_stop = next((t for t, n, _ in reg if n == "StopMove" and t > t_p2), None)
+    check(t_stop is not None and 4.8 <= t_stop - t_p2 <= 5.8, f"D: deja de seguir a {t_stop}")
+    print(f"  D. sin cabeza (solo YOLO) sigue andando; sin persona: velocidad 0 a los "
+          f"{cero - t_p1:.2f} s, recupera, y deja de seguir a los {t_stop - t_p2:.1f} s")
 
 # --- E. cámara congelada --------------------------------------------------------
-guion = [("dos_manos", 1.3, LEJOS, 0.0), ("neutro", 2.0, LEJOS, 0.0), ("dos_manos", 5.0, LEJOS, 0.0)]
-congelar = int((1.3 + 2.0 + 0.3) * FPS)
-codigo, out, reg = ejecutar_main(guion, congelar_desde=congelar, duracion=12.0)
-t_cong = (congelar + 1) / FPS
-mv = moves(reg)
-cero = next((t for t, a in mv if t > t_cong and a == (0.0, 0.0, 0.0)), None)
-check(cero is not None and cero - t_cong <= 0.5 + 0.15, f"E: velocidad 0 tarde: {cero}")
-check(all(a == (0.0, 0.0, 0.0) for t, a in mv if cero and t >= cero), "E: Move no nulo congelada")
-check(out.count("-> parar") == 0, "E: confirma un gesto con la camara congelada")
-print(f"  E. camara congelada: Move(0,0,0) a los {cero - t_cong:.2f} s, ningun gesto")
+if corre_caso("E"):
+    guion = [("dos_manos", 1.3, LEJOS, 0.0), ("neutro", 2.0, LEJOS, 0.0), ("dos_manos", 5.0, LEJOS, 0.0)]
+    congelar = int((1.3 + 2.0 + 0.3) * FPS)
+    codigo, out, reg = ejecutar_main(guion, congelar_desde=congelar, duracion=12.0)
+    t_cong = (congelar + 1) / FPS
+    mv = moves(reg)
+    cero = next((t for t, a in mv if t > t_cong and a == (0.0, 0.0, 0.0)), None)
+    check(cero is not None and cero - t_cong <= 0.5 + 0.15, f"E: velocidad 0 tarde: {cero}")
+    check(all(a == (0.0, 0.0, 0.0) for t, a in mv if cero and t >= cero), "E: Move no nulo congelada")
+    check(out.count("-> parar") == 0, "E: confirma un gesto con la camara congelada")
+    print(f"  E. camara congelada: Move(0,0,0) a los {cero - t_cong:.2f} s, ningun gesto")
 
 # --- F. estado viejo -----------------------------------------------------------
-T_EST = 1.3 + 2.0
+if corre_caso("F"):
+    T_EST = 1.3 + 2.0
 
 
-def estado_viejo(est, t0):
-    est.congelar_en = t0 + T_EST
-    est.descongelar_en = t0 + T_EST + 1.5
+    def estado_viejo(est, t0):
+        est.congelar_en = t0 + T_EST
+        est.descongelar_en = t0 + T_EST + 1.5
 
 
-guion = [("dos_manos", 1.3, LEJOS, 0.0), ("neutro", 2.0, LEJOS, 0.0),
-         ("dos_manos", 1.5, LEJOS, 0.0), ("neutro", 2.0, LEJOS, 0.0)]
-codigo, out, reg = ejecutar_main(guion, estado_cfg=estado_viejo)
-mv = moves(reg)
-cero = next((t for t, a in mv if t > T_EST and a == (0.0, 0.0, 0.0)), None)
-check(cero is not None and cero - T_EST <= 0.5 + 0.15, f"F: velocidad 0 tarde: {cero}")
-check(out.count("-> parar") == 0, "F: confirma un gesto con el estado viejo")
-check(any(a[0] > 0 for t, a in mv if t > T_EST + 2.0), "F: no sigue al volver el estado")
-print(f"  F. estado viejo: velocidad 0 a los {cero - T_EST:.2f} s; dos manos no cuenta")
+    guion = [("dos_manos", 1.3, LEJOS, 0.0), ("neutro", 2.0, LEJOS, 0.0),
+             ("dos_manos", 1.5, LEJOS, 0.0), ("neutro", 2.0, LEJOS, 0.0)]
+    codigo, out, reg = ejecutar_main(guion, estado_cfg=estado_viejo)
+    mv = moves(reg)
+    cero = next((t for t, a in mv if t > T_EST and a == (0.0, 0.0, 0.0)), None)
+    check(cero is not None and cero - T_EST <= 0.5 + 0.15, f"F: velocidad 0 tarde: {cero}")
+    check(out.count("-> parar") == 0, "F: confirma un gesto con el estado viejo")
+    check(any(a[0] > 0 for t, a in mv if t > T_EST + 2.0), "F: no sigue al volver el estado")
+    print(f"  F. estado viejo: velocidad 0 a los {cero - T_EST:.2f} s; dos manos no cuenta")
 
 # --- G. histéresis en el bucle completo ----------------------------------------
-rr = np.random.default_rng(5)
-guion = [("dos_manos", 1.3, 2.0, 0.0)]
-guion += [("neutro", 1 / FPS, float(2.3 + rr.uniform(-0.12, 0.12)), 0.0) for _ in range(45)]
-guion += [("neutro", 2.5, 2.9, 0.0)]
-guion += [("neutro", 1 / FPS, float(2.3 + rr.uniform(-0.1, 0.1)), 0.0) for _ in range(30)]
-guion += [("neutro", 1.5, 2.0, 0.0)]
-codigo, out, reg = ejecutar_main(guion)
-mv = moves(reg)
-vx = [a[0] for _, a in mv]
-arr = sum(1 for a, b in zip([0.0] + vx, vx) if a == 0 and b > 0)
-check(arr == 1, f"G: arranques {arr} (ruido dentro de la histeresis)")
-check(all(a[0] == 0 for t, a in mv if t < 1.3 + 3.0), "G: arranca con ruido a 2.3 m")
-print(f"  G. ruido +-0.12 m a 2.3 m: no arranca; a 2.9 m arranca; ruido en marcha: no para "
-      f"hasta 2.0 m ({arr} arranque)")
+if corre_caso("G"):
+    rr = np.random.default_rng(5)
+    guion = [("dos_manos", 1.3, 2.0, 0.0)]
+    guion += [("neutro", 1 / FPS, float(2.3 + rr.uniform(-0.12, 0.12)), 0.0) for _ in range(45)]
+    guion += [("neutro", 2.5, 2.9, 0.0)]
+    guion += [("neutro", 1 / FPS, float(2.3 + rr.uniform(-0.1, 0.1)), 0.0) for _ in range(30)]
+    guion += [("neutro", 1.5, 2.0, 0.0)]
+    codigo, out, reg = ejecutar_main(guion)
+    mv = moves(reg)
+    vx = [a[0] for _, a in mv]
+    arr = sum(1 for a, b in zip([0.0] + vx, vx) if a == 0 and b > 0)
+    check(arr == 1, f"G: arranques {arr} (ruido dentro de la histeresis)")
+    check(all(a[0] == 0 for t, a in mv if t < 1.3 + 3.0), "G: arranca con ruido a 2.3 m")
+    print(f"  G. ruido +-0.12 m a 2.3 m: no arranca; a 2.9 m arranca; ruido en marcha: no para "
+          f"hasta 2.0 m ({arr} arranque)")
 
 # --- H. marcha atrás -------------------------------------------------------------
-# Tras retroceder se para y se inclina; inclinado no mide la distancia: el
-# paso atras a 1.8 m se nota por el cambio de tam, se endereza, mide recto
-# 1.8 m (rearme) y al volver a 1.1 m retrocede otra vez.
-guion = [("dos_manos", 1.3, 2.0, 0.0), ("neutro", 7.0, CERCA, 0.0), ("neutro", 1.2, 1.8, 0.0),
-         ("neutro", 1.5, CERCA, 0.0)]
-codigo, out, reg = ejecutar_main(guion)
-mv = moves(reg)
-neg = [t for t, a in mv if a[0] < 0]
-check(neg and min(a[0] for _, a in mv) >= -0.15 - 1e-9, "H: no retrocede o demasiado rapido")
-prim = [t for t in neg if t < 8.3]
-check(prim and prim[-1] - prim[0] <= 3.0 + 0.6, f"H: retrocede {prim[-1] - prim[0]:.1f} s")
-check(any(t > 9.4 for t in neg), "H: no vuelve a retroceder tras alejarse")
-print(f"  H. a 1.1 m retrocede a -0.15 m/s {prim[-1] - prim[0]:.1f} s y se para; tras "
-      "alejarse a 1.8 m vuelve a poder retroceder")
+if corre_caso("H"):
+    # Tras retroceder se para y se inclina; inclinado no mide la distancia: el
+    # paso atras a 1.8 m se nota por el cambio de tam, se endereza, mide recto
+    # 1.8 m (rearme) y al volver a 1.1 m retrocede otra vez.
+    guion = [("dos_manos", 1.3, 2.0, 0.0), ("neutro", 7.0, CERCA, 0.0), ("neutro", 1.2, 1.8, 0.0),
+             ("neutro", 1.5, CERCA, 0.0)]
+    codigo, out, reg = ejecutar_main(guion)
+    mv = moves(reg)
+    neg = [t for t, a in mv if a[0] < 0]
+    check(neg and min(a[0] for _, a in mv) >= -0.15 - 1e-9, "H: no retrocede o demasiado rapido")
+    prim = [t for t in neg if t < 8.3]
+    check(prim and prim[-1] - prim[0] <= 3.0 + 0.6, f"H: retrocede {prim[-1] - prim[0]:.1f} s")
+    check(any(t > 9.4 for t in neg), "H: no vuelve a retroceder tras alejarse")
+    print(f"  H. a 1.1 m retrocede a -0.15 m/s {prim[-1] - prim[0]:.1f} s y se para; tras "
+          "alejarse a 1.8 m vuelve a poder retroceder")
 
 # --- I. inclinación siguiendo parado; recto antes de Move ----------------------
-guion = [("dos_manos", 1.3, 2.0, 0.0), ("auto", 5.0, 2.0, 0.0), ("auto", 3.0, LEJOS, 0.0)]
-codigo, out, reg = ejecutar_main(guion)
-mv = moves(reg)
-t_seg = 1.0                                       # dos manos confirmado (15 fotogramas)
-eu = [(t, a[1]) for t, n, a in reg if n == "Euler" and t > t_seg + 0.6]
-t_eu1 = next((t for t, p in eu if p != 0.0), None)
-t_balance = max((t for t, n, _ in reg if n == "BalanceStand" and t < (t_eu1 or 0)), default=None)
-check(t_balance is not None and t_eu1 is not None
-      and not any(t_balance < t < t_eu1 for t, _ in mv),
-      "I: no se inclina siguiendo parado, o sin BalanceStand (o con Move) antes")
-# Parado >= 1 s: recto (fin del Euler 0 al empezar a seguir) y sin Move distinto de 0.
-eu_todos = [(t, a[1]) for t, n, a in reg if n == "Euler"]
-t_recto = max((t for t, p in eu_todos if p == 0.0 and t < (t_eu1 or 0)), default=0.0)
-t_mov = max((t for t, a in mv if t < (t_eu1 or 0) and (a[0] or a[2])), default=-1e9)
-check(t_eu1 is not None and t_eu1 - max(t_recto, t_mov) >= 1.0 - 0.05,
-      "I: se inclina sin llevar 1 s parado")
-inclinado = [t for t, p in eu if p != 0.0]
-check(len(inclinado) >= 0.8 * (inclinado[-1] - inclinado[0]) / PERIODO,
-      f"I: no reenvia Euler cada {PERIODO} s ({len(inclinado)} envios)")
-t_e0 = next((t for t, p in eu if p == 0.0 and t > t_eu1), None)
-mv_tras = [t for t, a in mv if a[0] > 0 and t > (t_e0 or 99)]
-check(t_e0 is not None and mv_tras, "I: no se endereza ni avanza cuando la persona se aleja")
-check("enderezo" in out, "I: no avisa del enderezado")
-if not (t_e0 is not None and mv_tras):
-    print("    eventos:", [(round(t, 2), n, tuple(round(x, 3) for x in a)) for t, n, a in reg][:60])
-    print("    salida:", [l for l in out.splitlines() if l.strip() and "[dbg]" not in l][-25:])
-    sys.exit(1)
-print(f"  I. siguiendo parado >1 s en BalanceStand: Euler({SIGNO * MAX:+.2f}) {len(inclinado)} "
-      f"veces; la persona se aleja: Euler 0 y avanza {mv_tras[0] - t_e0:.2f} s despues")
+if corre_caso("I"):
+    guion = [("dos_manos", 1.3, 2.0, 0.0), ("auto", 5.0, 2.0, 0.0), ("auto", 3.0, LEJOS, 0.0)]
+    codigo, out, reg = ejecutar_main(guion)
+    mv = moves(reg)
+    t_seg = 1.0                                       # dos manos confirmado (15 fotogramas)
+    eu = [(t, a[1]) for t, n, a in reg if n == "Euler" and t > t_seg + 0.6]
+    t_eu1 = next((t for t, p in eu if p != 0.0), None)
+    t_balance = max((t for t, n, _ in reg if n == "BalanceStand" and t < (t_eu1 or 0)), default=None)
+    check(t_balance is not None and t_eu1 is not None
+          and not any(t_balance < t < t_eu1 for t, _ in mv),
+          "I: no se inclina siguiendo parado, o sin BalanceStand (o con Move) antes")
+    # Parado >= 1 s: recto (fin del Euler 0 al empezar a seguir) y sin Move distinto de 0.
+    eu_todos = [(t, a[1]) for t, n, a in reg if n == "Euler"]
+    t_recto = max((t for t, p in eu_todos if p == 0.0 and t < (t_eu1 or 0)), default=0.0)
+    t_mov = max((t for t, a in mv if t < (t_eu1 or 0) and (a[0] or a[2])), default=-1e9)
+    check(t_eu1 is not None and t_eu1 - max(t_recto, t_mov) >= 1.0 - 0.05,
+          "I: se inclina sin llevar 1 s parado")
+    inclinado = [t for t, p in eu if p != 0.0]
+    check(len(inclinado) >= 0.8 * (inclinado[-1] - inclinado[0]) / PERIODO,
+          f"I: no reenvia Euler cada {PERIODO} s ({len(inclinado)} envios)")
+    t_e0 = next((t for t, p in eu if p == 0.0 and t > t_eu1), None)
+    mv_tras = [t for t, a in mv if a[0] > 0 and t > (t_e0 or 99)]
+    check(t_e0 is not None and mv_tras, "I: no se endereza ni avanza cuando la persona se aleja")
+    check("enderezo" in out, "I: no avisa del enderezado")
+    if not (t_e0 is not None and mv_tras):
+        print("    eventos:", [(round(t, 2), n, tuple(round(x, 3) for x in a)) for t, n, a in reg][:60])
+        print("    salida:", [l for l in out.splitlines() if l.strip() and "[dbg]" not in l][-25:])
+        sys.exit(1)
+    print(f"  I. siguiendo parado >1 s en BalanceStand: Euler({SIGNO * MAX:+.2f}) {len(inclinado)} "
+          f"veces; la persona se aleja: Euler 0 y avanza {mv_tras[0] - t_e0:.2f} s despues")
+
+# --- I2. inclinado siguiendo: levantar los brazos NO endereza ---------------------
+if corre_caso("I2"):
+    # 2026-12-01: al levantar los brazos para dejar de seguir la caja de YOLO crecia
+    # (tam 0.91 -> 0.97) y se enderezaba. Con YOLO creciendo un 10 % con los brazos
+    # arriba, las piernas no cambian: sigue inclinado y para de seguir inclinado.
+    YOLO_BRAZOS["factor"] = 1.10
+    guion = [("dos_manos", 1.3, 2.0, 0.0), ("auto", 5.0, 2.0, 0.0), ("dos_manos", 1.5, 2.0, 0.0),
+             ("auto", 1.5, 2.0, 0.0)]
+    codigo, out, reg = ejecutar_main(guion)
+    YOLO_BRAZOS["factor"] = 1.0
+    eu = [(t, a[1]) for t, n, a in reg if n == "Euler"]
+    t_eu1 = next((t for t, p in eu if p != 0.0 and t > 1.6), None)
+    # (el cierre, al acabar el guion a los 9.3 s, si endereza)
+    ceros = [t for t, p in eu if p == 0.0 and t_eu1 and t_eu1 < t < 9.2]
+    check(t_eu1 is not None and t_eu1 < 6.3, "I2: no se inclina antes de levantar los brazos")
+    check("se mueve" not in out and not ceros,
+          f"I2: se endereza al levantar los brazos: {[l for l in out.splitlines() if 'se mueve' in l]}")
+    check("-> parar" in out, "I2: no deja de seguir con las dos manos")
+    # Brazos arriba MAS un paso atras (piernas mas cortas): si se endereza.
+    YOLO_BRAZOS["factor"] = 1.10
+    guion = [("dos_manos", 1.3, 2.0, 0.0), ("auto", 5.0, 2.0, 0.0), ("auto", 2.0, 2.6, 0.0)]
+    codigo, out, reg = ejecutar_main(guion)
+    YOLO_BRAZOS["factor"] = 1.0
+    check("la persona se mueve (piernas" in out, "I2: un paso atras inclinado no endereza")
+    # De lado (caderas): tambien.
+    guion = [("dos_manos", 1.3, 2.0, 0.0), ("auto", 5.0, 2.0, 0.0), ("auto", 2.0, 2.0, 0.45)]
+    codigo, out, reg = ejecutar_main(guion)
+    check("la persona se mueve (cadera lat" in out, "I2: moverse de lado inclinado no endereza")
+    print("  I2. inclinado: brazos arriba (caja YOLO +10 %) no endereza y para de seguir; "
+          "un paso atras (piernas) o de lado (caderas) si")
 
 # --- J. quieto de pie al arrancar (sin BalanceStand): BalanceStand y se inclina -----
-guion = [("neutro", 3.0, 2.0, 0.0)]
-codigo, out, reg = ejecutar_main(guion)
-seq = [n for _, n, _ in reg]
-eu = [(t, a[1]) for t, n, a in reg if n == "Euler"]
-check(seq[:1] == ["BalanceStand"] and any(p == SIGNO * MAX for _, p in eu),
-      f"J: quieto de pie no se inclina: {seq[:4]}")
-t_bal_j = next(t for t, n, _ in reg if n == "BalanceStand")
-t_inc_j = next((t for t, p in eu if p != 0.0), None)
-check(t_inc_j is not None and ESPERA_BAL - 0.02 <= t_inc_j - t_bal_j <= ESPERA_BAL + 0.3,
-      f"J: primer Euler {None if t_inc_j is None else round(t_inc_j - t_bal_j, 2)} s tras BalanceStand")
-check(not moves(reg), "J: Move estando quieto")
-check(eu[-1][1] == 0.0 and seq[-2:] == ["StopMove", "StandDown"], f"J: cierre {seq[-4:]}")
-print(f"  J. quieto de pie al arrancar: BalanceStand, {t_inc_j - t_bal_j:.2f} s despues Euler({SIGNO * MAX:+.2f}) cada "
-      f"{PERIODO} s ({sum(1 for _, p in eu if p)} envios), cierre con Euler 0")
+if corre_caso("J"):
+    guion = [("neutro", 3.0, 2.0, 0.0)]
+    codigo, out, reg = ejecutar_main(guion)
+    seq = [n for _, n, _ in reg]
+    eu = [(t, a[1]) for t, n, a in reg if n == "Euler"]
+    check(seq[:1] == ["BalanceStand"] and any(p == SIGNO * MAX for _, p in eu),
+          f"J: quieto de pie no se inclina: {seq[:4]}")
+    t_bal_j = next(t for t, n, _ in reg if n == "BalanceStand")
+    t_inc_j = next((t for t, p in eu if p != 0.0), None)
+    check(t_inc_j is not None and ESPERA_BAL - 0.02 <= t_inc_j - t_bal_j <= ESPERA_BAL + 0.3,
+          f"J: primer Euler {None if t_inc_j is None else round(t_inc_j - t_bal_j, 2)} s tras BalanceStand")
+    check(not moves(reg), "J: Move estando quieto")
+    check(eu[-1][1] == 0.0 and seq[-2:] == ["StopMove", "StandDown"], f"J: cierre {seq[-4:]}")
+    print(f"  J. quieto de pie al arrancar: BalanceStand, {t_inc_j - t_bal_j:.2f} s despues Euler({SIGNO * MAX:+.2f}) cada "
+          f"{PERIODO} s ({sum(1 for _, p in eu if p)} envios), cierre con Euler 0")
 
 # --- J2. primera secuencia sin efecto: comprueba con la IMU y reintenta ---------
-def primera_sin_efecto(t0):
-    SportFalso.balances_sin_efecto = 1
+if corre_caso("J2"):
+    def primera_sin_efecto(t0):
+        SportFalso.balances_sin_efecto = 1
 
 
-guion = [("neutro", 7.0, 2.0, 0.0)]
-codigo, out, reg = ejecutar_main(guion, durante=primera_sin_efecto)
-bals = [t for t, n, _ in reg if n == "BalanceStand"]
-check("reintento 1/" in out and len(bals) >= 2, f"J2: no reintenta: {len(bals)} BalanceStand")
-check(any(n == "Euler" and a[1] == SIGNO * MAX and t > bals[1] for t, n, a in reg),
-      "J2: tras el segundo BalanceStand no se vuelve a inclinar")
-check("reintento 2/" not in out, "J2: reintenta aunque ya se ha inclinado")
-check(not moves(reg), "J2: Move estando quieto")
-print(f"  J2. la 1a secuencia no inclina: la IMU lo ve, Euler 0 + BalanceStand "
-      f"{bals[1] - bals[0]:.2f} s despues y se inclina")
+    guion = [("neutro", 7.0, 2.0, 0.0)]
+    codigo, out, reg = ejecutar_main(guion, durante=primera_sin_efecto)
+    bals = [t for t, n, _ in reg if n == "BalanceStand"]
+    check("reintento 1/" in out and len(bals) >= 2, f"J2: no reintenta: {len(bals)} BalanceStand")
+    check(any(n == "Euler" and a[1] == SIGNO * MAX and t > bals[1] for t, n, a in reg),
+          "J2: tras el segundo BalanceStand no se vuelve a inclinar")
+    check("reintento 2/" not in out, "J2: reintenta aunque ya se ha inclinado")
+    check(not moves(reg), "J2: Move estando quieto")
+    print(f"  J2. la 1a secuencia no inclina: la IMU lo ve, Euler 0 + BalanceStand "
+          f"{bals[1] - bals[0]:.2f} s despues y se inclina")
 
 # --- J3. IMU que nunca cambia: como mucho reintentos_max reintentos ----------------
-guion = [("neutro", 14.0, 2.0, 0.0)]
-codigo, out, reg = ejecutar_main(guion, durante=lambda t0: setattr(SportFalso, "imu_muerta", True))
-maxr = int(CI["comprobar"]["reintentos_max"])
-check(f"reintento {maxr}/{maxr}" in out and f"tras {maxr} reintentos" in out
-      and f"reintento {maxr + 1}/" not in out, "J3: reintentos sin tope")
-print(f"  J3. IMU muerta: {maxr} reintentos y se queda inclinado")
+if corre_caso("J3"):
+    guion = [("neutro", 14.0, 2.0, 0.0)]
+    codigo, out, reg = ejecutar_main(guion, durante=lambda t0: setattr(SportFalso, "imu_muerta", True))
+    maxr = int(CI["comprobar"]["reintentos_max"])
+    check(f"reintento {maxr}/{maxr}" in out and f"tras {maxr} reintentos" in out
+          and f"reintento {maxr + 1}/" not in out, "J3: reintentos sin tope")
+    print(f"  J3. IMU muerta: {maxr} reintentos y se queda inclinado")
+
+# --- J4. siguiendo: anda, para y la 1a inclinacion no tiene efecto (tras
+if corre_caso("J4"):
+    # StopMove). El reintento es SOLO BalanceStand (sin Move ni StopMove) y se inclina.
+    guion = [("dos_manos", 1.3, 2.0, 0.0), ("auto", 2.0, LEJOS, 0.0), ("auto", 9.0, 2.0, 0.0)]
+    codigo, out, reg = ejecutar_main(guion, durante=lambda t0: setattr(SportFalso, "stopmove_anula", True))
+    check("reintento 1/" in out, "J4: siguiendo no detecta que no se ha inclinado")
+    eu_inc = [t for t, n, a in reg if n == "Euler" and a[1] != 0.0]
+    mv_nz = [t for t, a in moves(reg) if a[0] or a[2]]
+    t_mv_fin = max(mv_nz, default=0.0)
+    bals = [t for t, n, _ in reg if n == "BalanceStand" and t > t_mv_fin]
+    check(len(bals) >= 2, f"J4: {len(bals)} BalanceStand tras parar")
+    if len(bals) >= 2:
+        entre = [n for t, n, _ in reg if bals[0] < t < bals[1] and n in ("Move", "StopMove")]
+        check(not entre, f"J4: el reintento manda {sorted(set(entre))} antes del BalanceStand")
+        check(any(t > bals[1] for t in eu_inc), "J4: tras el reintento no vuelve a inclinarse")
+    check("reintento 2/" not in out, "J4: hace falta mas de un reintento")
+    print(f"  J4. siguiendo, 1a inclinacion sin efecto tras StopMove: reintento solo con "
+          f"BalanceStand ({bals[1] - bals[0]:.2f} s despues) y se inclina")
 
 # --- K. quieto inclinado y cruzados: Euler 0 antes de StandDown ----------------
-guion = [("mano_i", 1.3, 2.0, 0.0), ("auto", 3.0, 2.0, 0.0), ("cruzados", 1.3, 2.0, 0.0),
-         ("neutro", 0.5, 2.0, 0.0)]
-codigo, out, reg = ejecutar_main(guion, altura=0.07)
-eu = [(t, a[1]) for t, n, a in reg if n == "Euler"]
-check(any(p != 0.0 for _, p in eu), "K: no se inclina quieto")
-t_sd = next((t for t, n, _ in reg if n == "StandDown"), None)
-t_stop = next((t for t, n, _ in reg if n == "StopMove"), None)
-antes = [(t, p) for t, p in eu if t < (t_sd or 99)]
-t_ult_inc = max(t for t, p in antes if p != 0.0)
-ceros = [t for t, p in antes if p == 0.0 and t > t_ult_inc]
-check(t_sd and antes and antes[-1][1] == 0.0 and t_ult_inc < t_stop
-      and ceros and t_stop - ceros[0] >= T_END - 0.02,
-      "K: StandDown sin Euler 0 (t_enderezar_s) antes")
-check(not moves(reg), "K: Move estando quieto")
-print("  K. quieto inclinado y cruzados: Euler 0 durante "
-      f"{t_stop - ceros[0]:.2f} s, StopMove, StandDown; 0 Move")
+if corre_caso("K"):
+    guion = [("mano_i", 1.3, 2.0, 0.0), ("auto", 3.0, 2.0, 0.0), ("cruzados", 1.3, 2.0, 0.0),
+             ("neutro", 0.5, 2.0, 0.0)]
+    codigo, out, reg = ejecutar_main(guion, altura=0.07)
+    eu = [(t, a[1]) for t, n, a in reg if n == "Euler"]
+    check(any(p != 0.0 for _, p in eu), "K: no se inclina quieto")
+    t_sd = next((t for t, n, _ in reg if n == "StandDown"), None)
+    t_stop = next((t for t, n, _ in reg if n == "StopMove"), None)
+    antes = [(t, p) for t, p in eu if t < (t_sd or 99)]
+    t_ult_inc = max(t for t, p in antes if p != 0.0)
+    ceros = [t for t, p in antes if p == 0.0 and t > t_ult_inc]
+    check(t_sd and antes and antes[-1][1] == 0.0 and t_ult_inc < t_stop
+          and ceros and t_stop - ceros[0] >= T_END - 0.02,
+          "K: StandDown sin Euler 0 (t_enderezar_s) antes")
+    check(not moves(reg), "K: Move estando quieto")
+    print("  K. quieto inclinado y cruzados: Euler 0 durante "
+          f"{t_stop - ceros[0]:.2f} s, StopMove, StandDown; 0 Move")
 
 # --- L. cierre inclinado siguiendo -----------------------------------------------
-guion = [("dos_manos", 1.3, 2.0, 0.0), ("auto", 4.0, 2.0, 0.0)]
-codigo, out, reg = ejecutar_main(guion)
-seq = [(t, n, a) for t, n, a in reg]
-i_inc = max(i for i, (t, n, a) in enumerate(seq) if n == "Euler" and a[1] != 0.0)
-cola = [n for _, n, _ in seq[i_inc + 1:]]
-ceros = [t for t, n, a in seq[i_inc + 1:] if n == "Euler"]
-t_sd = next(t for t, n, _ in seq if n == "StandDown")
-check(cola[:1] == ["Euler"] and cola[-2:] == ["StopMove", "StandDown"]
-      and t_sd - ceros[0] >= T_END - 0.02, f"L: cierre {cola}")
-print(f"  L. cierre inclinado siguiendo: {len(ceros)} x Euler 0 y despues "
-      f"{[n for n in cola if n != 'Euler']}")
+if corre_caso("L"):
+    guion = [("dos_manos", 1.3, 2.0, 0.0), ("auto", 4.0, 2.0, 0.0)]
+    codigo, out, reg = ejecutar_main(guion)
+    seq = [(t, n, a) for t, n, a in reg]
+    i_inc = max(i for i, (t, n, a) in enumerate(seq) if n == "Euler" and a[1] != 0.0)
+    cola = [n for _, n, _ in seq[i_inc + 1:]]
+    ceros = [t for t, n, a in seq[i_inc + 1:] if n == "Euler"]
+    t_sd = next(t for t, n, _ in seq if n == "StandDown")
+    check(cola[:1] == ["Euler"] and cola[-2:] == ["StopMove", "StandDown"]
+          and t_sd - ceros[0] >= T_END - 0.02, f"L: cierre {cola}")
+    print(f"  L. cierre inclinado siguiendo: {len(ceros)} x Euler 0 y despues "
+          f"{[n for n in cola if n != 'Euler']}")
 
 # --- M. body_height al andar 0.27 -----------------------------------------------
-def bajar_altura(t0):
-    threading.Timer(2.0, lambda: setattr(SportFalso, "altura", 0.27)).start()
+if corre_caso("M"):
+    def bajar_altura(t0):
+        threading.Timer(2.0, lambda: setattr(SportFalso, "altura", 0.27)).start()
 
 
-guion = [("dos_manos", 1.3, LEJOS, 0.0), ("neutro", 3.0, LEJOS, 0.0)]
-codigo, out, reg = ejecutar_main(guion, durante=bajar_altura)
-check("deja de seguir" not in out and any(a[0] > 0 for t, a in moves(reg) if t > 2.5),
-      "M: deja de seguir con 0.27 m andando")
-print(f"  M. body_height 0.27 andando: sigue (rango de pie activo {CE['de_pie_activo'][0]}-"
-      f"{CE['de_pie_activo'][1]})")
-# Inclinado sube body_height (0.361-0.366 medido): sigue contando como de pie.
-rb, _ = nuevo_robot(0.366, GF.QUIETO)
-check(rb.postura() == GF.DUDOSO, f"0.366 recto y quieto: {rb.postura()}")
-rb.incl.estado = I.INCLINADO
-check(rb.postura() == GF.DE_PIE, f"0.366 inclinado: {rb.postura()} (de_pie_activo)")
-print("  M. body_height 0.366 inclinado: DE_PIE (de_pie_activo hasta 0.40); recto y quieto: DUDOSO")
+    guion = [("dos_manos", 1.3, LEJOS, 0.0), ("neutro", 3.0, LEJOS, 0.0)]
+    codigo, out, reg = ejecutar_main(guion, durante=bajar_altura)
+    check("deja de seguir" not in out and any(a[0] > 0 for t, a in moves(reg) if t > 2.5),
+          "M: deja de seguir con 0.27 m andando")
+    print(f"  M. body_height 0.27 andando: sigue (rango de pie activo {CE['de_pie_activo'][0]}-"
+          f"{CE['de_pie_activo'][1]})")
+    # Inclinado sube body_height (0.361-0.366 medido): sigue contando como de pie.
+    rb, _ = nuevo_robot(0.366, GF.QUIETO)
+    check(rb.postura() == GF.DUDOSO, f"0.366 recto y quieto: {rb.postura()}")
+    rb.incl.estado = I.INCLINADO
+    check(rb.postura() == GF.DE_PIE, f"0.366 inclinado: {rb.postura()} (de_pie_activo)")
+    print("  M. body_height 0.366 inclinado: DE_PIE (de_pie_activo hasta 0.40); recto y quieto: DUDOSO")
 
 # --- N. la IMU no cambia (como en el robot): se inclina igual, no se desactiva ----
-def imu_muerta(t0):
-    SportFalso.imu_muerta = True
+if corre_caso("N"):
+    def imu_muerta(t0):
+        SportFalso.imu_muerta = True
 
 
-guion = [("dos_manos", 1.3, 2.0, 0.0), (None, 5.0, 2.0, 0.0)]
-codigo, out, reg = ejecutar_main(guion, durante=imu_muerta)
-eu = eulers(reg)
-check("inclinacion desactivada" not in out and sum(1 for _, g in eu if g > 0) >= 10,
-      "N: depende de la IMU")
-print("  N. la IMU no cambia nunca: se inclina igual (solo tiempos)")
+    guion = [("dos_manos", 1.3, 2.0, 0.0), (None, 5.0, 2.0, 0.0)]
+    codigo, out, reg = ejecutar_main(guion, durante=imu_muerta)
+    eu = eulers(reg)
+    check("inclinacion desactivada" not in out and sum(1 for _, g in eu if g > 0) >= 10,
+          "N: depende de la IMU")
+    print("  N. la IMU no cambia nunca: se inclina igual (solo tiempos)")
 
 # --- P. --probar-inclinacion: el mismo método, con diagnóstico y medida -----------
-GF.paths.EXPERIMENTS = TMP / "experiments"
+if corre_caso("P"):
+    GF.paths.EXPERIMENTS = TMP / "experiments"
 
 
-def probar(euler_codigo=0, modelo=False, retardo=0.0, ignorar_s=None, **kw):
-    SportFalso.altura, SportFalso.pitch, SportFalso.imu_muerta = 0.31, 0.0, False
-    SportFalso.euler_codigo = euler_codigo
-    SportFalso.modelo_low, SportFalso.retardo_s, SportFalso.hist_euler = modelo, retardo, []
-    SportFalso.ignorar_hasta = 0.0 if ignorar_s is None else time.monotonic() + ignorar_s
-    REG.clear()
-    entrada = builtins.input
-    builtins.input = lambda *_: "s"
-    buf = io.StringIO()
-    kw.setdefault("mantener_s", 1.0)
-    try:
-        with redirect_stdout(buf):
-            r = GF.probar_inclinacion(GF.SalidaRobot(LIM_MOVE, 2.0), EstadoFalso(CE), CI,
-                                      CFG["acciones"], dry_run=False, **kw)
-    finally:
-        builtins.input = entrada
-        SportFalso.euler_codigo, SportFalso.modelo_low, SportFalso.ignorar_hasta = 0, False, 0.0
-    t0 = REG[0][0]
-    return r, buf.getvalue(), [(t - t0, n, a) for t, n, a in REG]
+    def probar(euler_codigo=0, modelo=False, retardo=0.0, ignorar_s=None, **kw):
+        SportFalso.altura, SportFalso.pitch, SportFalso.imu_muerta = 0.31, 0.0, False
+        SportFalso.euler_codigo = euler_codigo
+        SportFalso.modelo_low, SportFalso.retardo_s, SportFalso.hist_euler = modelo, retardo, []
+        SportFalso.ignorar_hasta = 0.0 if ignorar_s is None else time.monotonic() + ignorar_s
+        REG.clear()
+        entrada = builtins.input
+        builtins.input = lambda *_: "s"
+        buf = io.StringIO()
+        kw.setdefault("mantener_s", 1.0)
+        try:
+            with redirect_stdout(buf):
+                r = GF.probar_inclinacion(GF.SalidaRobot(LIM_MOVE, 2.0), EstadoFalso(CE), CI,
+                                          CFG["acciones"], dry_run=False, **kw)
+        finally:
+            builtins.input = entrada
+            SportFalso.euler_codigo, SportFalso.modelo_low, SportFalso.ignorar_hasta = 0, False, 0.0
+        t0 = REG[0][0]
+        return r, buf.getvalue(), [(t - t0, n, a) for t, n, a in REG]
 
 
-def ultima_prueba():
-    runs = sorted((TMP / "experiments" / "uc13_gesture_follow").glob("*_probar_inclinacion"))
-    if not runs:
-        return {}, []
-    man = json.loads((runs[-1] / "manifest.json").read_text())
-    return man, list(csv.DictReader(open(runs[-1] / "serie.csv")))
+    def ultima_prueba():
+        runs = sorted((TMP / "experiments" / "uc13_gesture_follow").glob("*_probar_inclinacion"))
+        if not runs:
+            return {}, []
+        man = json.loads((runs[-1] / "manifest.json").read_text())
+        return man, list(csv.DictReader(open(runs[-1] / "serie.csv")))
 
 
-r, out, reg = probar()
-comprobar_invariantes(reg, out, bucle=False)
-seq = [n for _, n, _ in reg]
-eu = [(t, a[1]) for t, n, a in reg if n == "Euler"]
-inc_p = [t for t, p in eu if p != 0.0]
-fin0 = [t for t, p in eu if p == 0.0 and t > inc_p[-1]]
-check(r == 0 and seq[0] == "BalanceStand" and inc_p and fin0, f"P: secuencia {seq[:5]}")
-check(all(p in (0.0, SIGNO * MAX) for _, p in eu), "P: otro pitch")
-check(len(inc_p) >= (CI["t_inclinar_s"] + 1.0) / PERIODO - 1, f"P: {len(inc_p)} Euler inclinado")
-check(fin0[-1] - fin0[0] >= 2.0 - 0.15 and eu[-1][1] == 0.0, "P: Euler 0 menos de 2 s al final")
-check("MotionSwitcher.CheckMode: {'form': '0', 'name': 'normal'}" in out
-      and "sport API del ROBOT: 1.0.0.1" in out, "P: no muestra el diagnostico")
-check("BalanceStand: codigo 0 = ok" in out and "mode: antes 0" in out, "P: codigo o mode")
-check(f"Euler {'inclinado c1':<15}: {len(inc_p)} enviados" in out and "0 = ok (aceptado) x" in out
-      and "Euler ACEPTADO" in out, "P: resumen de codigos")
-check("IMU usada para medir: sportmodestate" in out and "ciclo 1: SE HA MOVIDO" in out
-      and f"t_enderezar_s = {T_END}: OK" in out, "P: medida con sportmodestate")
-print(f"  P. --probar-inclinacion: diagnostico, BalanceStand, {len(inc_p)} x "
-      f"Euler({SIGNO * MAX:+.2f}) cada {PERIODO} s con su codigo, {len(fin0)} x Euler 0; "
-      "mide con la IMU disponible")
+    r, out, reg = probar()
+    comprobar_invariantes(reg, out, bucle=False)
+    seq = [n for _, n, _ in reg]
+    eu = [(t, a[1]) for t, n, a in reg if n == "Euler"]
+    inc_p = [t for t, p in eu if p != 0.0]
+    fin0 = [t for t, p in eu if p == 0.0 and t > inc_p[-1]]
+    check(r == 0 and seq[0] == "BalanceStand" and inc_p and fin0, f"P: secuencia {seq[:5]}")
+    check(all(p in (0.0, SIGNO * MAX) for _, p in eu), "P: otro pitch")
+    check(len(inc_p) >= (CI["t_inclinar_s"] + 1.0) / PERIODO - 1, f"P: {len(inc_p)} Euler inclinado")
+    check(fin0[-1] - fin0[0] >= 2.0 - 0.15 and eu[-1][1] == 0.0, "P: Euler 0 menos de 2 s al final")
+    check("MotionSwitcher.CheckMode: {'form': '0', 'name': 'normal'}" in out
+          and "sport API del ROBOT: 1.0.0.1" in out, "P: no muestra el diagnostico")
+    check("BalanceStand: codigo 0 = ok" in out and "mode: antes 0" in out, "P: codigo o mode")
+    check(f"Euler {'inclinado c1':<15}: {len(inc_p)} enviados" in out and "0 = ok (aceptado) x" in out
+          and "Euler ACEPTADO" in out, "P: resumen de codigos")
+    check("IMU usada para medir: sportmodestate" in out and "ciclo 1: SE HA MOVIDO" in out
+          and f"t_enderezar_s = {T_END}: OK" in out, "P: medida con sportmodestate")
+    print(f"  P. --probar-inclinacion: diagnostico, BalanceStand, {len(inc_p)} x "
+          f"Euler({SIGNO * MAX:+.2f}) cada {PERIODO} s con su codigo, {len(fin0)} x Euler 0; "
+          "mide con la IMU disponible")
 
-# Robot que responde con 0.8 s de retraso, 2 ciclos, con --log: latencia y vuelta.
-r, out, reg = probar(modelo=True, retardo=0.8, ciclos=2, espera_balance_s=0.5, log=True)
-man, serie = ultima_prueba()
-met = man.get("metricas", [])
-check(len(met) == 2 and all(m["movido"] for m in met), f"P retardo: {met}")
-check(all(0.7 <= m["latencia_s"] <= 1.0 for m in met), f"P retardo: latencias {met}")
-check(all(m["vuelta_ok"] is False and 0.7 <= m["vuelta_s"] <= 1.0 for m in met),
-      "P retardo: vuelta lenta no detectada")
-check(all(m["desviacion_max_grados"] * SIGNO > 13 for m in met), "P retardo: desviacion")
-check("tarda MAS que t_enderezar_s" in out and "OJO" in out, "P retardo: sin aviso de vuelta lenta")
-check(man.get("fuente_imu") == "lowstate" and man.get("ciclos") == 2
-      and len(serie) > 30 * 9 and {x["fase"] for x in serie} ==
-      {"espera", "recto", "inclinado", "enderezando"}, f"P retardo: --log ({len(serie)} filas)")
-print(f"  P. robot con 0.8 s de retraso: latencia {met[0]['latencia_s']:.2f}/"
-      f"{met[1]['latencia_s']:.2f} s, vuelta {met[0]['vuelta_s']:.2f} s -> avisa que pasa de "
-      f"t_enderezar_s; --log: serie.csv {len(serie)} filas y metricas en manifest.json")
+    # Robot que responde con 0.8 s de retraso, 2 ciclos, con --log: latencia y vuelta.
+    r, out, reg = probar(modelo=True, retardo=0.8, ciclos=2, espera_balance_s=0.5, log=True)
+    man, serie = ultima_prueba()
+    met = man.get("metricas", [])
+    check(len(met) == 2 and all(m["movido"] for m in met), f"P retardo: {met}")
+    check(all(0.7 <= m["latencia_s"] <= 1.0 for m in met), f"P retardo: latencias {met}")
+    check(all(m["vuelta_ok"] is False and 0.7 <= m["vuelta_s"] <= 1.0 for m in met),
+          "P retardo: vuelta lenta no detectada")
+    check(all(m["desviacion_max_grados"] * SIGNO > 13 for m in met), "P retardo: desviacion")
+    check("tarda MAS que t_enderezar_s" in out and "OJO" in out, "P retardo: sin aviso de vuelta lenta")
+    check(man.get("fuente_imu") == "lowstate" and man.get("ciclos") == 2
+          and len(serie) > 30 * 9 and {x["fase"] for x in serie} ==
+          {"espera", "recto", "inclinado", "enderezando"}, f"P retardo: --log ({len(serie)} filas)")
+    print(f"  P. robot con 0.8 s de retraso: latencia {met[0]['latencia_s']:.2f}/"
+          f"{met[1]['latencia_s']:.2f} s, vuelta {met[0]['vuelta_s']:.2f} s -> avisa que pasa de "
+          f"t_enderezar_s; --log: serie.csv {len(serie)} filas y metricas en manifest.json")
 
-# Primera secuencia ignorada (como en el robot): ciclo 1 no, ciclo 2 si -> PATRON.
-r, out, reg = probar(modelo=True, retardo=0.1, ciclos=2, espera_balance_s=0.5,
-                     ignorar_s=0.5 + 0.3 + 1.5 + 0.5, log=True)
-man, _ = ultima_prueba()
-met = man.get("metricas", [])
-check(len(met) == 2 and not met[0]["movido"] and met[1]["movido"], f"P patron: {met}")
-check("ciclo 1: NO se ha movido" in out and "ciclo 2: SE HA MOVIDO" in out
-      and "PATRON" in out, "P patron: no lo explica")
-print("  P. primera secuencia sin efecto: ciclo 1 NO, ciclo 2 SI -> lo dice (PATRON)")
+    # Primera secuencia ignorada (como en el robot): ciclo 1 no, ciclo 2 si -> PATRON.
+    r, out, reg = probar(modelo=True, retardo=0.1, ciclos=2, espera_balance_s=0.5,
+                         ignorar_s=0.5 + 0.3 + 1.5 + 0.5, log=True)
+    man, _ = ultima_prueba()
+    met = man.get("metricas", [])
+    check(len(met) == 2 and not met[0]["movido"] and met[1]["movido"], f"P patron: {met}")
+    check("ciclo 1: NO se ha movido" in out and "ciclo 2: SE HA MOVIDO" in out
+          and "PATRON" in out, "P patron: no lo explica")
+    print("  P. primera secuencia sin efecto: ciclo 1 NO, ciclo 2 SI -> lo dice (PATRON)")
 
-# Robot que no implementa Euler: lo dice claramente.
-r, out, reg = probar(euler_codigo=3203)
-check(f"Euler({SIGNO * MAX:+.3f}) devolvio 3203 = el robot NO IMPLEMENTA" in out
-      and "RECHAZA o no responde a Euler (3203" in out and "no implementa Euler" in out,
-      "P: no explica el 3203")
-print("  P. si el robot devuelve 3203 a Euler: lo dice (no implementado: firmware/servicio)")
+    # Robot que no implementa Euler: lo dice claramente.
+    r, out, reg = probar(euler_codigo=3203)
+    check(f"Euler({SIGNO * MAX:+.3f}) devolvio 3203 = el robot NO IMPLEMENTA" in out
+          and "RECHAZA o no responde a Euler (3203" in out and "no implementa Euler" in out,
+          "P: no explica el 3203")
+    print("  P. si el robot devuelve 3203 a Euler: lo dice (no implementado: firmware/servicio)")
 
-# Por la linea de ordenes: --ciclos, --mantener y --espera-balance llegan a la prueba.
-codigo, out, reg = ejecutar_main([("neutro", 1.0, 2.0, 0.0)],
-                                 extra=("--probar-inclinacion", "--ciclos", "2",
-                                        "--mantener", "0.5", "--espera-balance", "0.2"))
-check(codigo == 0 and "espera 0.2 s" in out and "2 ciclo(s)" in out and "ciclo 2:" in out
-      and "durante 1.0 s" in out, "P: opciones de la linea de ordenes")
-print("  P. --probar-inclinacion --ciclos 2 --mantener 0.5 --espera-balance 0.2: llegan")
+    # Por la linea de ordenes: --ciclos, --mantener y --espera-balance llegan a la prueba.
+    codigo, out, reg = ejecutar_main([("neutro", 1.0, 2.0, 0.0)],
+                                     extra=("--probar-inclinacion", "--ciclos", "2",
+                                            "--mantener", "0.5", "--espera-balance", "0.2"))
+    check(codigo == 0 and "espera 0.2 s" in out and "2 ciclo(s)" in out and "ciclo 2:" in out
+          and "durante 1.0 s" in out, "P: opciones de la linea de ordenes")
+    print("  P. --probar-inclinacion --ciclos 2 --mantener 0.5 --espera-balance 0.2: llegan")
 
 # --- Q. inclinacion.activa: false: ningun Euler, sigue igual -------------------
-guion = [("dos_manos", 1.3, 2.0, 0.0), ("neutro", 3.0, 2.0, 0.0), ("neutro", 2.0, LEJOS, 0.0)]
-codigo, out, reg = ejecutar_main(guion, cfg_extra={"inclinacion": {"activa": False}})
-check(not any(n == "Euler" for _, n, _ in reg), "Q: Euler con la inclinacion desactivada")
-check(any(a[0] > 0 for _, a in moves(reg)) and "-> seguir" in out, "Q: no sigue sin inclinacion")
-print("  Q. con inclinacion.activa: false: 0 Euler; sigue y anda igual")
+if corre_caso("Q"):
+    guion = [("dos_manos", 1.3, 2.0, 0.0), ("neutro", 3.0, 2.0, 0.0), ("neutro", 2.0, LEJOS, 0.0)]
+    codigo, out, reg = ejecutar_main(guion, cfg_extra={"inclinacion": {"activa": False}})
+    check(not any(n == "Euler" for _, n, _ in reg), "Q: Euler con la inclinacion desactivada")
+    check(any(a[0] > 0 for _, a in moves(reg)) and "-> seguir" in out, "Q: no sigue sin inclinacion")
+    print("  Q. con inclinacion.activa: false: 0 Euler; sigue y anda igual")
 
 # --- S. saludo con la mano en el bucle completo ------------------------------------
-def hellos(reg):
-    return [t for t, n, _ in reg if n == "Hello"]
+if corre_caso("S"):
+    def hellos(reg):
+        return [t for t, n, _ in reg if n == "Hello"]
 
 
-# S1. De pie y quieto: se inclina, saluda 4 s -> UN Hello (endereza antes), y
-# después vuelve a inclinarse (BalanceStand tras Hello + espera_balance_s).
-T_S = 2.0
-guion = [("neutro", T_S, 2.0, 0.0), ("saludo", 4.0, 2.0, 0.0), ("neutro", 3.0, 2.0, 0.0)]
-codigo, out, reg = ejecutar_main(guion)
-h = hellos(reg)
-check(len(h) == 1, f"S1: {len(h)} Hello con 4 s saludando (re-armado)")
-eu = [(t, a[1]) for t, n, a in reg if n == "Euler"]
-check(any(p != 0.0 for t, p in eu if t < T_S), "S1: no estaba inclinado antes de saludar")
-t_conf = next((float(l.split("[")[1].split("s]")[0]) for l in out.splitlines()
-               if "gesto saludo, robot" in l), None)
-check(t_conf is not None and t_conf - T_S <= 1.6,
-      f"S1: saludo confirmado {None if t_conf is None else round(t_conf - T_S, 2)} s despues de empezar")
-if h:
-    antes = [p for t, p in eu if t < h[0]]
-    check(antes and antes[-1] == 0.0, "S1: Hello sin enderezar antes")
-    t_bal = next((t for t, n, _ in reg if n == "BalanceStand" and t > h[0]), None)
-    t_inc = next((t for t, p in eu if p != 0.0 and t > h[0]), None)
-    check(t_bal is not None and t_inc is not None and t_inc - t_bal >= ESPERA_BAL - 0.02,
-          f"S1: no vuelve a inclinarse tras Hello (BalanceStand {t_bal}, Euler {t_inc})")
-check("-> saludar" in out and "gesto saludo" in out, "S1: no lo dice")
-check(not moves(reg), "S1: Move estando quieto")
-print(f"  S1. de pie: saludar 4 s -> confirmado a los {t_conf - T_S:.2f} s, 1 Hello a los "
-      f"{h[0] - T_S:.2f} s (tras enderezar) y "
-      f"vuelve a inclinarse {t_inc - t_bal:.2f} s tras el BalanceStand")
+    # S1. De pie y quieto: se inclina, saluda 4 s -> UN Hello (endereza antes), y
+    # después vuelve a inclinarse (BalanceStand tras Hello + espera_balance_s).
+    T_S = 2.0
+    guion = [("neutro", T_S, 2.0, 0.0), ("saludo", 4.0, 2.0, 0.0), ("neutro", 3.0, 2.0, 0.0)]
+    codigo, out, reg = ejecutar_main(guion)
+    h = hellos(reg)
+    check(len(h) == 1, f"S1: {len(h)} Hello con 4 s saludando (re-armado)")
+    eu = [(t, a[1]) for t, n, a in reg if n == "Euler"]
+    check(any(p != 0.0 for t, p in eu if t < T_S), "S1: no estaba inclinado antes de saludar")
+    t_conf = next((float(l.split("[")[1].split("s]")[0]) for l in out.splitlines()
+                   if "gesto saludo, robot" in l), None)
+    check(t_conf is not None and t_conf - T_S <= 1.6,
+          f"S1: saludo confirmado {None if t_conf is None else round(t_conf - T_S, 2)} s despues de empezar")
+    if h:
+        antes = [p for t, p in eu if t < h[0]]
+        check(antes and antes[-1] == 0.0, "S1: Hello sin enderezar antes")
+        t_bal = next((t for t, n, _ in reg if n == "BalanceStand" and t > h[0]), None)
+        t_inc = next((t for t, p in eu if p != 0.0 and t > h[0]), None)
+        check(t_bal is not None and t_inc is not None and t_inc - t_bal >= ESPERA_BAL - 0.02,
+              f"S1: no vuelve a inclinarse tras Hello (BalanceStand {t_bal}, Euler {t_inc})")
+    check("-> saludar" in out and "gesto saludo" in out, "S1: no lo dice")
+    check(not moves(reg), "S1: Move estando quieto")
+    print(f"  S1. de pie: saludar 4 s -> confirmado a los {t_conf - T_S:.2f} s, 1 Hello a los "
+          f"{h[0] - T_S:.2f} s (tras enderezar) y "
+          f"vuelve a inclinarse {t_inc - t_bal:.2f} s tras el BalanceStand")
 
-# S2. De pie, una mano levantada QUIETA 4 s: nada.
-codigo, out, reg = ejecutar_main([("neutro", 1.0, 2.0, 0.0), ("mano_i", 4.0, 2.0, 0.0)])
-check(not hellos(reg) and "-> saludar" not in out, "S2: mano quieta dispara Hello")
-print("  S2. de pie, mano levantada quieta 4 s: ningun Hello")
+    # S2. De pie, una mano levantada QUIETA 4 s: nada.
+    codigo, out, reg = ejecutar_main([("neutro", 1.0, 2.0, 0.0), ("mano_i", 4.0, 2.0, 0.0)])
+    check(not hellos(reg) and "-> saludar" not in out, "S2: mano quieta dispara Hello")
+    print("  S2. de pie, mano levantada quieta 4 s: ningun Hello")
 
-# S3. Tumbado y saludando (mano derecha): se levanta, y NO hace Hello después
-# aunque siga saludando (re-armado); al volver a saludar, sí.
-guion = [("saludo_d", 3.0, 2.0, 0.0), ("neutro", 1.5, 2.0, 0.0), ("saludo_d", 2.5, 2.0, 0.0)]
-codigo, out, reg = ejecutar_main(guion, altura=0.07)
-seq = nombres(reg)
-check(seq[:2] == ["StandUp", "BalanceStand"], f"S3: no se levanta: {seq[:3]}")
-t_h = hellos(reg)
-check(len(t_h) == 1 and t_h[0] > 4.5, f"S3: Hello {t_h} (esperado uno solo, tras volver a saludar)")
-print("  S3. tumbado: saludo -> StandUp; seguir saludando no hace Hello; al repetir, Hello")
+    # S3. Tumbado y saludando (mano derecha): se levanta, y NO hace Hello después
+    # aunque siga saludando (re-armado); al volver a saludar, sí.
+    guion = [("saludo_d", 3.0, 2.0, 0.0), ("neutro", 1.5, 2.0, 0.0), ("saludo_d", 2.5, 2.0, 0.0)]
+    codigo, out, reg = ejecutar_main(guion, altura=0.07)
+    seq = nombres(reg)
+    check(seq[:2] == ["StandUp", "BalanceStand"], f"S3: no se levanta: {seq[:3]}")
+    t_h = hellos(reg)
+    check(len(t_h) == 1 and t_h[0] > 4.5, f"S3: Hello {t_h} (esperado uno solo, tras volver a saludar)")
+    print("  S3. tumbado: saludo -> StandUp; seguir saludando no hace Hello; al repetir, Hello")
 
-# S4. Siguiendo: saludar no para ni hace Hello; sigue andando.
-guion = [("dos_manos", 1.3, LEJOS, 0.0), ("neutro", 0.5, LEJOS, 0.0), ("saludo", 3.0, LEJOS, 0.0)]
-codigo, out, reg = ejecutar_main(guion)
-check(not hellos(reg) and out.count("-> parar") == 0, "S4: saludar siguiendo hace algo")
-check(any(a[0] > 0 for t, a in moves(reg) if t > 2.5), "S4: deja de andar")
-print("  S4. siguiendo: saludar no hace nada (ni Hello ni parar); sigue andando")
+    # S4. Siguiendo: saludar no para ni hace Hello; sigue andando.
+    guion = [("dos_manos", 1.3, LEJOS, 0.0), ("neutro", 0.5, LEJOS, 0.0), ("saludo", 3.0, LEJOS, 0.0)]
+    codigo, out, reg = ejecutar_main(guion)
+    check(not hellos(reg) and out.count("-> parar") == 0, "S4: saludar siguiendo hace algo")
+    check(any(a[0] > 0 for t, a in moves(reg) if t > 2.5), "S4: deja de andar")
+    print("  S4. siguiendo: saludar no hace nada (ni Hello ni parar); sigue andando")
 
-# S5. saludo.activo: false: nada (la T sigue saludando).
-guion = [("neutro", 1.0, 2.0, 0.0), ("saludo", 3.0, 2.0, 0.0), ("neutro", 0.5, 2.0, 0.0),
-         ("t", 1.3, 2.0, 0.0), ("neutro", 0.5, 2.0, 0.0)]
-g_off = copy.deepcopy(CFG["gestos"])
-g_off["saludo"]["activo"] = False
-codigo, out, reg = ejecutar_main(guion, cfg_extra={"gestos": g_off})
-check(len(hellos(reg)) == 1 and hellos(reg)[0] > 4.5, f"S5: Hello {hellos(reg)} con saludo off")
-print("  S5. saludo.activo false: saludar no hace nada; la T sigue haciendo Hello")
+    # S5. saludo.activo: false: nada (la T sigue saludando).
+    guion = [("neutro", 1.0, 2.0, 0.0), ("saludo", 3.0, 2.0, 0.0), ("neutro", 0.5, 2.0, 0.0),
+             ("t", 1.3, 2.0, 0.0), ("neutro", 0.5, 2.0, 0.0)]
+    g_off = copy.deepcopy(CFG["gestos"])
+    g_off["saludo"]["activo"] = False
+    codigo, out, reg = ejecutar_main(guion, cfg_extra={"gestos": g_off})
+    check(len(hellos(reg)) == 1 and hellos(reg)[0] > 4.5, f"S5: Hello {hellos(reg)} con saludo off")
+    print("  S5. saludo.activo false: saludar no hace nada; la T sigue haciendo Hello")
+
+    # S6. Hello devuelve 3104 (el robot saluda pero la respuesta no llega a tiempo):
+    # sigue la secuencia, BalanceStand y vuelve a inclinarse.
+    guion = [("neutro", T_S, 2.0, 0.0), ("saludo", 2.0, 2.0, 0.0), ("neutro", 3.0, 2.0, 0.0)]
+    codigo, out, reg = ejecutar_main(guion, durante=lambda t0: setattr(SportFalso, "hello_codigo", 3104))
+    h = hellos(reg)
+    t_bal = next((t for t, n, _ in reg if n == "BalanceStand" and h and t > h[0]), None)
+    t_inc = next((t for t, n, a in reg if n == "Euler" and a[1] != 0.0 and t_bal and t > t_bal), None)
+    check(len(h) == 1 and "3104" in out, f"S6: {len(h)} Hello / no avisa del 3104")
+    check(t_bal is not None and t_inc is not None, "S6: tras Hello 3104 no hay BalanceStand o no se inclina")
+    check("error:Hello" not in out, "S6: el 3104 sigue tratandose como error")
+    print("  S6. Hello con 3104: avisa, sigue la secuencia (BalanceStand) y vuelve a inclinarse")
+
+    # S7. La IMU tarda 1.0 s en volver a recto tras Euler 0: el Hello espera a verlo recto.
+    RET = 1.0
+    codigo, out, reg = ejecutar_main(guion, durante=lambda t0: setattr(SportFalso, "recto_retardo_s", RET))
+    h = hellos(reg)
+    eu = [(t, a[1]) for t, n, a in reg if n == "Euler"]
+    t_e0 = None
+    if h:
+        for t, p in eu:
+            if t >= h[0]:
+                break
+            if p != 0.0:
+                t_e0 = None
+            elif t_e0 is None:
+                t_e0 = t
+    check(len(h) == 1 and t_e0 is not None and h[0] - t_e0 >= RET - 0.05,
+          f"S7: Hello {None if not h or t_e0 is None else round(h[0] - t_e0, 2)} s tras Euler 0 "
+          f"(la IMU tarda {RET} s)")
+    print(f"  S7. IMU lenta ({RET} s): Hello {h[0] - t_e0:.2f} s despues del Euler 0, ya recto")
 
 # --- O. dry-run y --log ---------------------------------------------------------
-guion = [("dos_manos", 1.3, LEJOS, 0.0), ("neutro", 1.5, LEJOS, 0.0)]
-codigo, out, reg = ejecutar_main(guion, extra=("--dry-run",))
-check(N_SPORT["n"] == 0 and not reg and "haria: SportClient.Move(" in out, "O: dry-run")
-GF.paths.EXPERIMENTS = TMP / "experiments"
-codigo, out, reg = ejecutar_main(guion, extra=("--log",))
-runs = sorted((TMP / "experiments" / "uc13_gesture_follow").glob("*"))
-check(bool(runs), "O: --log no escribe")
-sys.path.insert(0, str(UC / "eval"))
-import measure  # noqa: E402
-if runs:
-    filas = list(csv.DictReader(open(runs[-1] / "metrics.csv")))
-    res = measure.medir(filas)
-    check(all(c in filas[0] for c in ("saludo_cambios", "saludo_amplitud", "saludo_lado",
-                                      "saludo_x_i", "saludo_x_d")) and "saludo" in res,
-          "O: metrics.csv sin las columnas del saludo")
-    check(json.loads((runs[-1] / "manifest.json").read_text())["usecase"] == "uc13_gesture_follow",
-          "O: usecase")
-    print(f"  O. dry-run: 0 SportClient; --log: {len(filas)} filas, vx_max {res['vx_max']}, "
-          f"cuerpo {res.get('cuerpo')}")
+if corre_caso("O"):
+    guion = [("dos_manos", 1.3, LEJOS, 0.0), ("neutro", 1.5, LEJOS, 0.0)]
+    codigo, out, reg = ejecutar_main(guion, extra=("--dry-run",))
+    check(N_SPORT["n"] == 0 and not reg and "haria: SportClient.Move(" in out, "O: dry-run")
+    GF.paths.EXPERIMENTS = TMP / "experiments"
+    codigo, out, reg = ejecutar_main(guion, extra=("--log",))
+    runs = sorted((TMP / "experiments" / "uc13_gesture_follow").glob("*"))
+    check(bool(runs), "O: --log no escribe")
+    if runs:
+        filas = list(csv.DictReader(open(runs[-1] / "metrics.csv")))
+        res = measure.medir(filas)
+        check(all(c in filas[0] for c in ("saludo_cambios", "saludo_amplitud", "saludo_lado",
+                                          "saludo_x_i", "saludo_x_d")) and "saludo" in res,
+              "O: metrics.csv sin las columnas del saludo")
+        check(json.loads((runs[-1] / "manifest.json").read_text())["usecase"] == "uc13_gesture_follow",
+              "O: usecase")
+        print(f"  O. dry-run: 0 SportClient; --log: {len(filas)} filas, vx_max {res['vx_max']}, "
+              f"cuerpo {res.get('cuerpo')}")
 
 
 # --- OB. evitar obstaculos: Move por ObstaclesAvoidClient y cierre como estaba ----
-OA_REG.clear()
-codigo, out, reg = ejecutar_main([("dos_manos", 1.3, 3.0, 0.0), (None, 2.0, 3.0, 0.0)])
-oa = [n for n, _ in OA_REG]
-check(oa[:3] == ["SwitchGet", "SwitchSet", "UseRemoteCommandFromApi"]
-      and OA_REG[1][1] == (True,) and OA_REG[2][1] == (True,), f"OB: no se enciende: {oa[:4]}")
-check(any(n == "Move" and a[0] > 0 for n, a in OA_REG), "OB: los Move no van por evitar obstaculos")
-check(OA_REG[-2:] == [("UseRemoteCommandFromApi", (False,)), ("SwitchSet", (False,))],
-      f"OB: al cerrar no lo devuelve como estaba: {OA_REG[-3:]}")
-check("ENCENDIDO" in out, "OB: no avisa de que esta encendido")
-# Si el robot no tiene el servicio (3203): avisa y Move directo por SportClient.
-OA_REG.clear()
-EvitarFalso.fallar = 3203
-codigo, out, reg = ejecutar_main([("dos_manos", 1.3, 3.0, 0.0), (None, 2.0, 3.0, 0.0)])
-check("PUEDE CHOCAR" in out and not any(n == "Move" for n, _ in OA_REG)
-      and any(n == "Move" for _, n, _ in reg), "OB: sin servicio no va directo o no avisa")
-# obligatorio: no se crea la salida (main no llega a mover nada).
-try:
-    with redirect_stdout(io.StringIO()):
-        GF.SalidaRobot(LIM_MOVE, 2.0, {"activa": True, "obligatorio": True})
-    check(False, "OB: obligatorio arranca sin servicio")
-except RuntimeError:
-    check(True, "")
-EvitarFalso.fallar = 0
-print("  OB. evitar obstaculos: se enciende, Move por ObstaclesAvoidClient, al cerrar "
-      "como estaba; sin servicio: avisa y va directo; obligatorio: no arranca")
+if corre_caso("OB"):
+    OA_REG.clear()
+    codigo, out, reg = ejecutar_main([("dos_manos", 1.3, 3.0, 0.0), (None, 2.0, 3.0, 0.0)])
+    oa = [n for n, _ in OA_REG]
+    check(oa[:3] == ["SwitchGet", "SwitchSet", "UseRemoteCommandFromApi"]
+          and OA_REG[1][1] == (True,) and OA_REG[2][1] == (True,), f"OB: no se enciende: {oa[:4]}")
+    check(any(n == "Move" and a[0] > 0 for n, a in OA_REG), "OB: los Move no van por evitar obstaculos")
+    check(OA_REG[-3:] == [("UseRemoteCommandFromApi", (False,)), ("SwitchSet", (False,)),
+                         ("SwitchGet", ())],
+          f"OB: al cerrar no lo devuelve como estaba (y lo comprueba): {OA_REG[-3:]}")
+    check("ENCENDIDO" in out, "OB: no avisa de que esta encendido")
+    check("devuelto como estaba (comprobado" in out and "NO se ha podido" not in out,
+          "OB: no dice que lo ha comprobado")
+    check("CONEXION PERDIDA" not in out, "OB: avisa de conexion perdida sin haberla perdido")
+    # Al cerrar, UseRemoteCommandFromApi(False) sin respuesta (3104): lo dice.
+    OA_REG.clear()
+    EvitarFalso.fallar_cierre = 3104
+    codigo, out, reg = ejecutar_main([("dos_manos", 1.3, 3.0, 0.0), (None, 2.0, 3.0, 0.0)])
+    EvitarFalso.fallar_cierre = 0
+    check("NO se ha podido devolver" in out and "3104" in out
+          and "devuelto como estaba (comprobado" not in out,
+          "OB: con 3104 al cerrar dice que lo ha devuelto")
+    # SwitchGet no cuadra (el robot no ha hecho caso a SwitchSet): lo dice.
+    OA_REG.clear()
+    orig_set = EvitarFalso.SwitchSet
+    EvitarFalso.SwitchSet = lambda self, on: (OA_REG.append(("SwitchSet", (on,))),
+                                              setattr(EvitarFalso, "encendido", True), 0)[2]
+    codigo, out, reg = ejecutar_main([("dos_manos", 1.3, 3.0, 0.0), (None, 2.0, 3.0, 0.0)])
+    EvitarFalso.SwitchSet, EvitarFalso.encendido = orig_set, False
+    check("SwitchGet dice encendido" in out and "NO se ha podido devolver" in out,
+          "OB: no comprueba con SwitchGet")
+
+# --- CX. conexion perdida andando: aviso real --------------------------------
+if corre_caso("CX"):
+    # Imagen y estado se cortan a la vez con el robot andando a 0.4 m/s.
+    T_CX = 1.3 + 2.0
+
+
+    def corte_estado(est, t0):
+        est.congelar_en = t0 + T_CX
+
+
+    OA_REG.clear()
+    codigo, out, reg = ejecutar_main([("dos_manos", 1.3, LEJOS, 0.0), ("neutro", 9.0, LEJOS, 0.0)],
+                                     congelar_desde=int(T_CX * FPS), estado_cfg=corte_estado,
+                                     duracion=12.0)
+    check(out.count("CONEXION PERDIDA") == 1, f"CX: aviso de conexion perdida {out.count('CONEXION PERDIDA')} veces")
+    check("vx=+0.40" in out and "MANTIENE" in out and "COGE EL ROBOT" in out,
+          "CX: no dice la ultima velocidad ni que el robot la mantiene")
+    check("sin conexion con el robot" in out and "la camara ha dejado" not in out,
+          "CX: al salir dice camara en vez de conexion")
+    check("SIN CONEXION con el robot: lo que sigue probablemente NO llega" in out,
+          "CX: el cierre no avisa de que no llega")
+    check("conexion con el robot perdida 1 vez" in out, "CX: resumen sin la conexion perdida")
+    # Solo la camara (el estado llega): no es conexion perdida.
+    codigo, out, reg = ejecutar_main([("dos_manos", 1.3, LEJOS, 0.0), ("neutro", 9.0, LEJOS, 0.0)],
+                                     congelar_desde=int(T_CX * FPS), duracion=12.0)
+    check("CONEXION PERDIDA" not in out and "la camara ha dejado" in out,
+          "CX: solo camara se toma por conexion perdida")
+    # Se corta y vuelve: aviso una vez y "recuperada".
+
+
+    def corte_corto(est, t0):
+        est.congelar_en = t0 + T_CX
+        est.descongelar_en = t0 + T_CX + 1.5
+
+
+    codigo, out, reg = ejecutar_main([("dos_manos", 1.3, LEJOS, 0.0), ("neutro", 6.0, LEJOS, 0.0)],
+                                     estado_cfg=corte_corto,
+                                     durante=lambda t0: CORTE_IMG.update(desde=t0 + T_CX,
+                                                                         hasta=t0 + T_CX + 1.5))
+    CORTE_IMG.update(desde=None, hasta=None)
+    check(out.count("CONEXION PERDIDA") == 1 and "conexion recuperada" in out,
+          "CX: corte corto sin aviso o sin 'recuperada'")
+    print("  CX. conexion perdida andando: avisa una vez con vx=+0.40 y que el robot la mantiene; "
+          "al cerrar dice que no llega; solo camara no cuenta; corte corto: 'recuperada'; "
+          "al cerrar comprueba codigos (3104) y SwitchGet")
+
+# --- AV. aviso "vuelvo a aceptar gestos" al acabar el cooldown -----------------
+if corre_caso("AV"):
+    # Unidad: subir en trozos y reconstruir; buscar el unique_id en formatos distintos.
+    wav = (UC / "assets" / "ladrido.wav").read_bytes()
+    tz = AL.trozos_subida(wav, "uc13_ladrido", trozo=1000)
+    check(base64.b64decode("".join(t["block_content"] for t in tz)) == wav
+          and tz[-1]["current_block_index"] == tz[0]["total_block_number"] == len(tz)
+          and all(t["file_md5"] == tz[0]["file_md5"] for t in tz), "AV: trozos del wav")
+    check(AL.buscar_unique_id('{"audio_list":[{"UNIQUE_ID":"a1","CUSTOM_NAME":"otro"},'
+                              '{"UNIQUE_ID":"a2","CUSTOM_NAME":"uc13_ladrido"}]}',
+                              "uc13_ladrido") == "a2"
+          and AL.buscar_unique_id({"data": [{"unique_id": 7, "file_name": "uc13_ladrido.wav"}]},
+                                  "uc13_ladrido") == "7"
+          and AL.buscar_unique_id("{}", "uc13_ladrido") is None
+          and AL.buscar_unique_id("no es json", "uc13_ladrido") is None,
+          "AV: buscar_unique_id")
+    # Bucle: dos manos (seguir) -> cooldown 1 s -> aviso: 2 parpadeos y ladrido.
+    AV_REG.clear()
+    AudioFalso.subidos.clear(); AudioFalso.trozos.clear()
+    cav = {"activa": True, "luz": {"activa": True, "brillo": 10, "parpadeos": 2,
+                                   "encendida_s": 0.05},
+           "sonido": {"activa": True, "wav": "assets/ladrido.wav", "nombre": "uc13_ladrido"}}
+    codigo, out, reg = ejecutar_main([("dos_manos", 1.3, 2.0, 0.0), ("neutro", 3.0, 2.0, 0.0)],
+                                     cfg_extra={"aviso_listo": cav})
+    t0_av = min(t for t, _, _ in AV_REG)
+    sets = [(t, v) for t, n, v in AV_REG if n == "SetBrightness"]
+    play = [t for t, n, p in AV_REG if n == f"audio_{AL.API_REPRODUCIR}"]
+    check(out.count("listo: acepto gestos") == 1, f"AV: avisos {out.count('listo: acepto gestos')}")
+    check(AudioFalso.subidos.get("uc13_ladrido") == wav, "AV: no sube el ladrido")
+    check(len(play) == 1 and all(p["unique_id"] == "id-uc13_ladrido"
+                                 for _, n, p in AV_REG if n == f"audio_{AL.API_REPRODUCIR}"),
+          f"AV: reproducir {len(play)} veces o sin el unique_id")
+    check([v for _, v in sets][:4] == [10, 3, 10, 3] and sets[-1][1] == 3,
+          f"AV: luz {[v for _, v in sets]} (debe parpadear y volver al brillo de antes)")
+    check(play and play[0] > t0_av and "aviso listo: luz" in out and "ladrido (unique_id" in out,
+          "AV: no dice al arrancar que el aviso esta listo")
+    # Segunda vez: ya esta en la lista, no se vuelve a subir.
+    n_subidas = sum(1 for _, n, _ in AV_REG if n == f"audio_{AL.API_SUBIR}")
+    AV_REG.clear()
+    codigo, out, reg = ejecutar_main([("dos_manos", 1.3, 2.0, 0.0), ("neutro", 2.5, 2.0, 0.0)],
+                                     cfg_extra={"aviso_listo": cav})
+    check(not any(n == f"audio_{AL.API_SUBIR}" for _, n, _ in AV_REG),
+          "AV: vuelve a subir el ladrido aunque ya esta")
+    # activa: false -> nada. Sonido que falla -> avisa una vez y sigue.
+    AV_REG.clear()
+    codigo, out, reg = ejecutar_main([("dos_manos", 1.3, 2.0, 0.0), ("neutro", 2.5, 2.0, 0.0)],
+                                     cfg_extra={"aviso_listo": {"activa": False}})
+    check(not AV_REG and "listo: acepto gestos" not in out, "AV: activa false hace algo")
+    orig = AudioFalso.llamar
+    AudioFalso.llamar = lambda self, api, p: ((3104, None) if api == AL.API_REPRODUCIR
+                                              else orig(self, api, p))
+    codigo, out, reg = ejecutar_main([("dos_manos", 1.3, 2.0, 0.0), ("neutro", 2.5, 2.0, 0.0)],
+                                     cfg_extra={"aviso_listo": cav})
+    AudioFalso.llamar = orig
+    check(codigo == 0 and "aviso listo, ladrido: codigo 3104" in out, "AV: fallo del ladrido")
+    print(f"  AV. cooldown acabado: 1 aviso, ladrido subido ({n_subidas} trozos) y reproducido, "
+          "luz 10/3 x2 y vuelve; la 2a vez no sube; activa false: nada; 3104: avisa y sigue")
+    # Si el robot no tiene el servicio (3203): avisa y Move directo por SportClient.
+    OA_REG.clear()
+    EvitarFalso.fallar = 3203
+    codigo, out, reg = ejecutar_main([("dos_manos", 1.3, 3.0, 0.0), (None, 2.0, 3.0, 0.0)])
+    check("PUEDE CHOCAR" in out and not any(n == "Move" for n, _ in OA_REG)
+          and any(n == "Move" for _, n, _ in reg), "OB: sin servicio no va directo o no avisa")
+    # obligatorio: no se crea la salida (main no llega a mover nada).
+    try:
+        with redirect_stdout(io.StringIO()):
+            GF.SalidaRobot(LIM_MOVE, 2.0, {"activa": True, "obligatorio": True})
+        check(False, "OB: obligatorio arranca sin servicio")
+    except RuntimeError:
+        check(True, "")
+    EvitarFalso.fallar = 0
+    print("  OB. evitar obstaculos: se enciende, Move por ObstaclesAvoidClient, al cerrar "
+          "como estaba; sin servicio: avisa y va directo; obligatorio: no arranca")
 
 
 # ===========================================================================
@@ -1612,5 +1966,8 @@ for run in runs:
 if not runs:
     print("  (no estan los experimentos de hoy: se omite)")
 
+if ELEGIDOS is not None:
+    print(f"\n(modo rapido: casos de la 7 corridos: {' '.join(CORRIDOS) or 'ninguno'}; "
+          f"sin correr: {len(CASOS_7) - len(CORRIDOS)}. Antes de subir: tests/correr_uc13.py)")
 print(f"\n{N_OK} comprobaciones OK, {len(FALLOS)} fallos")
 sys.exit(1 if FALLOS else 0)

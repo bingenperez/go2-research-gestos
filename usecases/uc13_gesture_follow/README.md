@@ -145,7 +145,8 @@ levanta el morro**: con +0.25 el morro bajó (2026-11-20).
 | `t_enderezar_s` | `0.7` | Euler 0 durante 0.7 s antes de volver a mandar `Move` (medido: recto en ~0.4 s) |
 | `espera_balance_s` | `1.0` | tras cualquier `BalanceStand`, espera antes del primer Euler (como en las pruebas que funcionaron) |
 | `espera_quieto_s` | `1.0` | tiempo en reposo antes de inclinarse |
-| `banda_tam` | `0.04` | inclinado: cambio de `tam` que indica que te mueves |
+| `banda_piernas` | `0.10` | inclinado: cambio relativo del largo caderas → tobillos (MediaPipe) que indica que te acercas o alejas; el lateral de las caderas usa `lat_girar`. Levantar los brazos no cuenta |
+| `banda_pies` | `0.04` | inclinado y sin piernas visibles: cambio del borde de abajo de la caja de YOLO (pies) |
 
 ```
 RECTO ─inclinar─► INCLINANDO ─0.5 s─► INCLINADO ─enderezar─► ENDEREZANDO ─0.7 s─► RECTO
@@ -196,6 +197,8 @@ estudio. Sin efecto no hay riesgo (no se anda inclinado ni se depende de la
 IMU), pero esa vez el robot no mira hacia arriba.
 
 **Arreglo provisional (rama `inclinar-siempre`):** en la práctica el perro solo se inclinaba después del saludo (la segunda secuencia). Ahora, 0.8 s después de darse por inclinado, el bucle mira la IMU; si no ha girado al menos 3°, manda Euler 0, otro `BalanceStand` y se vuelve a inclinar (como mucho 3 veces seguidas; `inclinacion.comprobar` en el yaml). La IMU solo decide si se repite; la seguridad sigue siendo por tiempos. Sale en pantalla como `no se ha inclinado (IMU ...): reintento n/3`.
+
+Prueba del 2026-12-01 (`2026-12-01T091921`): siguiendo, los reintentos tampoco inclinaban (IMU −0,5° en vez de −13°), porque `Seguidor` mandaba `Move(0,0,0)` y luego `StopMove` + `BalanceStand`; quieto, el reintento (solo `BalanceStand`) sí funcionaba. Ahora el reintento es **solo `BalanceStand`** en cuanto está recto, también siguiendo (`rebalancear`). Antes del Hello, tras enderezar se espera a que la IMU lo vea recto (como mucho `comprobar.recto_max_s`). Un Hello con código 3104 (respuesta tarde; el robot saluda igual) ya no corta la secuencia: se espera, se comprueba de pie y `BalanceStand`.
 
 Para estudiarlo, `--probar-inclinacion` **mide en el tiempo** con la IMU de
 `rt/lowstate` (si no llega, la de `sportmodestate`) a ~50 Hz. La IMU solo
@@ -335,6 +338,39 @@ SDK: `unitree_sdk2py.go2.obstacles_avoid.ObstaclesAvoidClient`.
 3. Siguiendo, con una caja delante entre tú y el robot: frena o la rodea.
 4. Siguiendo a 2 m: no te toma a ti por obstáculo (no se queda parado).
 5. Al cerrar, el mando vuelve a mover el robot.
+
+### Conexión perdida (2026-12-01)
+
+Con `obstaculos` encendido, si se corta el cable el robot **mantiene la última
+velocidad** y no hace caso al joystick: desde el PC ya no se puede parar. El
+programa ahora lo dice claro (`[!!] CONEXION PERDIDA ... COGE EL ROBOT o
+apagalo`), y al cerrar comprueba los códigos de `UseRemoteCommandFromApi(False)`
+y `SwitchSet` (y `SwitchGet`) en vez de decir siempre "devuelto como estaba".
+Que el robot se pare solo queda pendiente (vigilante en el Jetson).
+
+## Aviso "vuelvo a aceptar gestos"
+
+Al acabar el cooldown (`aviso_listo` en el yaml): `>> listo: acepto gestos otra
+vez` en la salida y, en el robot, parpadeo de la luz frontal (`VuiClient`, SDK
+oficial) y/o ladrido por el altavoz (servicio `audiohub`, **no oficial** pero probado en el robot: ids
+del driver WebRTC `legion1581/unitree_webrtc_connect`). El ladrido
+(`assets/ladrido.wav`, CC0, ver `assets/LICENCIAS.md`) se sube una vez al robot
+con el nombre `uc13_ladrido`. Nada de esto mueve el robot.
+
+Prueba corta, robot quieto (no lo mueve):
+
+    python3 usecases/uc13_gesture_follow/deploy/gesture_follow.py --mode real --iface eno1 --probar-aviso
+
+Probado 2026-12-01: la luz parpadea y el ladrido suena; `sonido.activa: true`.
+
+## Tests
+
+    python3 usecases/uc13_gesture_follow/tests/test_uc13.py --casos I2,CX   # mientras se trabaja
+    python3 usecases/uc13_gesture_follow/tests/test_uc13.py --sin-7         # ~10 s
+    python3 usecases/uc13_gesture_follow/tests/correr_uc13.py               # completa, ~80 s
+
+La sección 7 (main() en tiempo real) es casi todo el tiempo: ~300 de ~310 s en
+serie. `correr_uc13.py` la corre caso a caso en paralelo.
 
 ## Estado
 

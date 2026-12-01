@@ -131,6 +131,8 @@ class Pose:
     medidas_t: str = ""                 # para --debug: lo que mide la T
     lateral: float | None = None        # centro del torso, [-1, +1]
     tam: float | None = None            # hombros -> tobillos, fracción del alto
+    # (lateral de las caderas, caderas -> tobillos): ver medir_piernas.
+    piernas: tuple[float | None, float | None] | None = None
 
 
 # ===========================================================================
@@ -484,6 +486,25 @@ def medir_persona(p: np.ndarray, vis_min: float) -> tuple[float | None, float | 
     return lateral, tam
 
 
+def medir_piernas(p: np.ndarray, vis_min: float) -> tuple[float | None, float | None]:
+    """(lateral, largo) solo con caderas y tobillos: para notar si la persona
+    se mueve con el robot inclinado. Levantar los brazos (o los hombros) no
+    lo cambia; acercarse/alejarse cambia el largo y moverse de lado, el lateral.
+
+    lateral  media x de las caderas visibles, en [-1, +1]. None sin caderas.
+    largo    y tobillos - y caderas (medias de los visibles), fracción del alto
+             de la imagen. None si faltan caderas o tobillos.
+    """
+    caderas = [i for i in (CADERA_I, CADERA_D) if _ve(p, i, vis_min)]
+    tobillos = [i for i in (TOBILLO_I, TOBILLO_D) if _ve(p, i, vis_min)]
+    lateral = float((np.mean(p[caderas, 0]) - 0.5) / 0.5) if caderas else None
+    largo = None
+    if caderas and tobillos:
+        t = float(np.mean(p[tobillos, 1]) - np.mean(p[caderas, 1]))
+        largo = t if t > 0 else None
+    return lateral, largo
+
+
 def area_visible(p: np.ndarray, vis_min: float) -> float:
     v = p[p[:, 2] >= vis_min]
     if len(v) < 4:
@@ -661,7 +682,7 @@ def pose_desde_puntos(p: np.ndarray, cfg_gestos: dict, forma: tuple,
     lateral, tam = medir_persona(p, vis)
     return Pose(visible=True, gesto=clasificar(p, cfg_gestos), puntos=p, caja=caja,
                 n_personas=n_personas, medidas_t=texto_t(p, cfg_gestos),
-                lateral=lateral, tam=tam)
+                lateral=lateral, tam=tam, piernas=medir_piernas(p, vis))
 
 
 def dibujar(imagen: np.ndarray, pose: Pose, lineas: list[str], vis_min: float,

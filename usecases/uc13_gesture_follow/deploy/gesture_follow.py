@@ -109,6 +109,8 @@ from perception.pose import (CRUZADOS, DOS, MANO, NINGUNO, SALUDO, T,  # noqa: E
                              DetectorSaludo, MedidaSaludo, Pose)
 
 UC = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(UC / "deploy"))
+from aviso_listo import AvisoListo, probar_aviso  # noqa: E402
 
 DE_PIE, TUMBADO, SENTADO = "DE_PIE", "TUMBADO", "SENTADO"
 DUDOSO, SIN_DATOS = "DUDOSO", "SIN_DATOS"
@@ -394,21 +396,48 @@ class SalidaRobot:
         print(f"  evitar obstaculos: ENCENDIDO (antes {'encendido' if self.oa_previo else 'apagado'}); "
               "Move va por ObstaclesAvoidClient")
 
-    def soltar_obstaculos(self) -> None:
-        """Cierre: el mando vuelve a mandar y el servicio queda como estaba."""
+    def soltar_obstaculos(self) -> bool:
+        """Cierre: el mando vuelve a mandar y el servicio queda como estaba.
+
+        Se comprueba el código de cada llamada (sin conexión llegan 3104 =
+        sin respuesta) y, al final, SwitchGet. Devuelve True solo si todo ha
+        respondido 0 y el interruptor ha quedado como estaba.
+        """
         if self.oa is None:
-            return
+            return True
         oa, self.oa = self.oa, None
         # Move(0,0,0) ya lo manda cerrar() si seguia (con el cuerpo recto).
+        fallos = []
         for nombre, llamada in (("UseRemoteCommandFromApi(False)",
                                  lambda: oa.UseRemoteCommandFromApi(False)),
                                 (f"SwitchSet({self.oa_previo})",
                                  lambda: oa.SwitchSet(self.oa_previo))):
             try:
-                llamada()
+                codigo = int(llamada() or 0)
             except Exception as e:
-                print(f"  [!] evitar obstaculos, {nombre} fallo: {e}")
-        print("  evitar obstaculos: devuelto como estaba")
+                fallos.append(f"{nombre}: {e}")
+                continue
+            if codigo != 0:
+                fallos.append(f"{nombre}: {texto_codigo(codigo)}")
+        if not fallos:
+            try:
+                codigo, ahora = oa.SwitchGet()
+                if int(codigo) != 0:
+                    fallos.append(f"SwitchGet: {texto_codigo(int(codigo))}")
+                elif bool(ahora) != self.oa_previo:
+                    fallos.append(f"SwitchGet dice {'encendido' if ahora else 'apagado'}, "
+                                  f"antes {'encendido' if self.oa_previo else 'apagado'}")
+            except Exception as e:
+                fallos.append(f"SwitchGet: {e}")
+        if fallos:
+            for f in fallos:
+                print(f"  [!] evitar obstaculos, {f}")
+            print("  [!] evitar obstaculos: NO se ha podido devolver como estaba. El mando "
+                  "puede no mover el robot (el servicio sigue esperando ordenes del programa).\n"
+                  "      Con conexion: vuelve a lanzar y cierra con q. Si no: apaga el robot.")
+            return False
+        print("  evitar obstaculos: devuelto como estaba (comprobado: codigos 0 y SwitchGet)")
+        return True
 
     def llamar(self, nombre: str) -> int:
         if nombre not in PERMITIDAS:
@@ -520,6 +549,9 @@ class Robot:
         self.pitch_base: float | None = None
         self.comprobada = True
         self.reintentos = 0
+        # Reintento pendiente: BalanceStand SOLO (sin Move ni StopMove) en
+        # cuanto esté recto. Ver rebalancear().
+        self.rebalance = False
 
     # -- postura -------------------------------------------------------
     def activo(self) -> bool:
@@ -551,6 +583,7 @@ class Robot:
             self.t_move_no_cero = time.monotonic()
             self.en_balance = False
             self.reintentos = 0
+            self.rebalance = False
         return codigo
 
     def puede_inclinarse(self, ahora: float) -> bool:
@@ -559,7 +592,8 @@ class Robot:
         desde el último BalanceStand. Esa espera (1 s) es la de
         --probar-inclinacion, la única condición que ha funcionado en el robot
         (2026-11-20); el primer Euler justo tras BalanceStand no se ha probado."""
-        return (self.incl.activa and self.en_balance and self.postura() == DE_PIE
+        return (self.incl.activa and self.en_balance and not self.rebalance
+                and self.postura() == DE_PIE
                 and self.vx == 0.0 and abs(self.wz) < 0.05
                 and ahora - self.t_move_no_cero >= float(self.ci["espera_quieto_s"])
                 and ahora - self.t_balance >= float(self.ci.get("espera_balance_s", 1.0)))
@@ -614,8 +648,26 @@ class Robot:
         print(f"\n  [!] no se ha inclinado (IMU {giro:+.1f} grados): reintento "
               f"{self.reintentos}/{maximo} (Euler 0 + BalanceStand)")
         self.incl.enderezar(ahora)
-        self.en_balance = False           # QUIETO: balance_quieto; siguiendo: Seguidor
-        self.t_balance_quieto = -1e9
+        # Sigue en BalanceStand: así Seguidor no manda Move(0,0,0) ni
+        # StopMove + BalanceStand (siguiendo, con eso el reintento tampoco
+        # inclinaba, log 2026-12-01T091921). rebalancear() manda solo
+        # BalanceStand en cuanto esté recto, como QUIETO (que sí funcionaba).
+        self.rebalance = True
+
+    def rebalancear(self, ahora: float) -> None:
+        """Reintento pendiente: BalanceStand solo, sin Move ni StopMove, en
+        cuanto el cuerpo esté recto. Si se ha movido, el reintento ya no vale
+        (el bucle normal hará su BalanceStand)."""
+        if not self.rebalance or not self.incl.recto_y_estable():
+            return
+        self.rebalance = False
+        if self.vx != 0.0 or abs(self.wz) >= 0.05 or self.postura() != DE_PIE:
+            return
+        try:
+            self._llamar("BalanceStand")
+        except Abortar as e:
+            print(f"  [!] BalanceStand del reintento: {e}")
+            self.en_balance = False
 
     def balance_quieto(self, ahora: float) -> None:
         """QUIETO de pie sin BalanceStand (p. ej. lo levantó el mando antes de
@@ -674,6 +726,7 @@ class Robot:
         elif nombre in ("StandDown", "StandUp", "RiseSit", "Hello"):
             self.en_balance = False
             self.reintentos = 0
+            self.rebalance = False
 
     def _dormir(self, clave: str, interrumpible: bool = True) -> None:
         if not dormir(float(self.c[clave]), interrumpible):
@@ -751,11 +804,42 @@ class Robot:
                              interrumpible=not forzar)
         return "ok"
 
+    def _esperar_recto_imu(self) -> None:
+        """Tras enderezar (por tiempos), espera a que la IMU lo confirme:
+        |pitch - pitch de antes de inclinarse| < comprobar.min_grados, como
+        mucho comprobar.recto_max_s. Sin IMU no espera. No decide nada más."""
+        cc = self.ci.get("comprobar") or {}
+        if self.simulado or self.virtual or not cc.get("activa", True):
+            return
+        base = self.pitch_base if self.pitch_base is not None else 0.0
+        umbral = float(cc.get("min_grados", 3.0))
+        fin = time.monotonic() + float(cc.get("recto_max_s", 1.0))
+        p = None
+        while time.monotonic() < fin:
+            p = self._pitch_imu()
+            if p is None or abs(math.degrees(p - base)) < umbral:
+                return
+            time.sleep(0.02)
+        print(f"  [!] la IMU aun no lo ve recto ({math.degrees(p - base):+.1f} grados): sigo")
+
     def saludar(self) -> str:
         """Euler 0, Hello, esperar, comprobar DE_PIE y BalanceStand (para poder
         volver a inclinarse y ver los gestos)."""
         self.enderezar()
-        self._llamar("Hello", {DE_PIE})
+        self._esperar_recto_imu()
+        try:
+            self._llamar("Hello", {DE_PIE})
+        except Abortar as e:
+            if str(e) != "error:Hello_codigo_3104":
+                raise
+            # 3104 = la respuesta RPC no llega a tiempo, pero el robot SÍ
+            # saluda (log 2026-12-01T091921: sube a 0.373 m y pitch -17.5).
+            # Se sigue la secuencia para acabar con BalanceStand.
+            print("  [!] Hello sin respuesta a tiempo (3104): el robot suele "
+                  "saludar igual; sigo (esperar, de pie, BalanceStand)")
+            self.en_balance = False
+            self.reintentos = 0
+            self.rebalance = False
         self._dormir("espera_hello_s", interrumpible=False)
         try:
             self._esperar_estado(DE_PIE, float(self.c["estable_s"]),
@@ -943,6 +1027,16 @@ class Seguidor:
         self.f_lat = Filtro(tipo, ventana, alfa)
         self.f_tam_inc = Filtro("mediana", ventana, 1.0)
         self.f_lat_inc = Filtro("mediana", ventana, 1.0)
+        # Inclinado: piernas (caderas -> tobillos y lateral de caderas) y pies
+        # (borde de abajo de la caja de YOLO), con su referencia.
+        self.f_largo = Filtro("mediana", ventana, 1.0)
+        self.f_lat_cad = Filtro("mediana", ventana, 1.0)
+        self.f_pies = Filtro("mediana", ventana, 1.0)
+        self.largo: float | None = None
+        self.lat_cad: float | None = None
+        self.pies: float | None = None
+        self.ref_largo: float | None = None
+        self.ref_pies: float | None = None
         self.periodo = 1.0 / float(cfg.get("move_hz", 20.0))
         self.t_persona = 0.0
         self.t_no_de_pie: float | None = None
@@ -950,7 +1044,6 @@ class Seguidor:
         self.t_prev = time.monotonic()
         self.t_reposo: float | None = None
         self.t_inclinado: float | None = None
-        self.ref_tam: float | None = None
         self.estaba_recto = True
         # Tras enderezarse para volver a medir, no se deja inclinar otra vez
         # hasta que el control haya podido decidir (si no, se inclinaría en
@@ -969,13 +1062,13 @@ class Seguidor:
         self.control.detener()
         for f in (self.f_tam, self.f_lat, self.f_tam_inc, self.f_lat_inc):
             f.reiniciar()
+        self._olvidar_inclinado()
         self.t_persona = ahora
         self.t_no_de_pie = None
         self.t_prev = ahora
         self.t_move = -1e9
         self.t_reposo = None
         self.t_inclinado = None
-        self.ref_tam = None
         # Al empezar a seguir hay que medir la distancia RECTO antes de
         # inclinarse: no se inclina hasta espera_quieto_s después. (Sin esto,
         # si el gesto se confirma durante la espera de espera_balance_s, aún
@@ -985,6 +1078,37 @@ class Seguidor:
         if not self.robot.incl.recto_y_estable():
             self.robot.incl.enderezar(ahora)
             self.para_medir = True
+
+    def _olvidar_inclinado(self) -> None:
+        """Fuera de INCLINADO las medidas y referencias de piernas no valen."""
+        self.t_inclinado = None
+        self.ref_largo = self.ref_pies = None
+        self.largo = self.lat_cad = self.pies = None
+        for f in (self.f_largo, self.f_lat_cad, self.f_pies):
+            f.reiniciar()
+
+    def _se_mueve_inclinado(self) -> str:
+        """Inclinado: "" si la persona sigue en su sitio; si no, el motivo.
+
+        Solo piernas: largo caderas -> tobillos (cambio relativo > banda_piernas:
+        se acerca o se aleja) y lateral de las caderas (> lat_girar). Sin
+        piernas en la imagen: borde de abajo de la caja (cambio > banda_pies)
+        y lateral de la caja. NO se usa el alto de la caja: levantar los
+        brazos lo cambia.
+        """
+        ci = self.ci
+        if self.largo is not None and self.ref_largo:
+            cambio = self.largo / self.ref_largo - 1.0
+            if abs(cambio) > float(ci.get("banda_piernas", 0.10)):
+                return (f"piernas {self.ref_largo:.3f} -> {self.largo:.3f} "
+                        f"({100 * cambio:+.0f} %)")
+        elif self.pies is not None and self.ref_pies is not None:
+            if abs(self.pies - self.ref_pies) > float(ci.get("banda_pies", 0.04)):
+                return f"pies {self.ref_pies:.2f} -> {self.pies:.2f}"
+        lat = self.lat_cad if self.lat_cad is not None else self.lateral
+        if lat is not None and abs(lat) > float(self.c["lat_girar"]):
+            return f"{'cadera' if self.lat_cad is not None else 'caja'} lat {lat:+.2f}"
+        return ""
 
     def _enviar(self, vx: float, wz: float, ahora: float, forzar: bool = False) -> str:
         """Move limitado a move_hz. Pasar a cero se envía al momento."""
@@ -1007,8 +1131,14 @@ class Seguidor:
         return self._enviar(0.0, 0.0, ahora, forzar=True)
 
     def paso(self, ahora: float, sano: bool, persona: Persona | None, nueva: bool,
-             postura: str) -> str:
-        """Un ciclo. Devuelve "" o el motivo para DEJAR de seguir."""
+             postura: str, piernas: tuple[float | None, float | None] | None = None,
+             pies: float | None = None) -> str:
+        """Un ciclo. Devuelve "" o el motivo para DEJAR de seguir.
+
+        piernas: (lateral de caderas, caderas -> tobillos) de la pose de la
+        persona seguida; pies: borde de abajo de su caja. Solo se usan con el
+        cuerpo inclinado, para notar si se mueve.
+        """
         r = self.robot
         if not r.siguiendo():
             return ""
@@ -1050,6 +1180,13 @@ class Seguidor:
                 else:
                     self.lateral = self.f_lat_inc.paso(persona.lateral)
                     self.tam = self.f_tam_inc.paso(persona.tam)
+                    lat_c, largo = piernas if piernas is not None else (None, None)
+                    if largo is not None:
+                        self.largo = self.f_largo.paso(largo)
+                    if lat_c is not None:
+                        self.lat_cad = self.f_lat_cad.paso(lat_c)
+                    if pies is not None:
+                        self.pies = self.f_pies.paso(pies)
             else:
                 self.lateral = self.tam = None
 
@@ -1078,25 +1215,24 @@ class Seguidor:
             self.d = None
             if r.incl.estado == INCLINADO:
                 self.t_inclinado = self.t_inclinado or ahora
-                if (self.ref_tam is None and self.tam is not None
-                        and ahora - self.t_inclinado >= 0.5):
-                    self.ref_tam = self.tam
-                elif self.ref_tam is not None and self.tam is not None:
-                    se_mueve = abs(self.tam - self.ref_tam) > float(self.ci["banda_tam"])
-                    lado = self.lateral is not None and abs(self.lateral) > float(self.c["lat_girar"])
-                    if se_mueve or lado:
-                        print(f"\n  la persona se mueve (tam {self.ref_tam:.2f} -> "
-                              f"{self.tam:.2f}, lat {_f(self.lateral, '+.2f')}): enderezo")
+                if ahora - self.t_inclinado >= 0.5:
+                    # Referencias (cada una en cuanto haya medida).
+                    if self.ref_largo is None and self.largo is not None:
+                        self.ref_largo = self.largo
+                    if self.ref_pies is None and self.pies is not None:
+                        self.ref_pies = self.pies
+                    motivo = self._se_mueve_inclinado()
+                    if motivo:
+                        print(f"\n  la persona se mueve ({motivo}): enderezo")
                         r.incl.enderezar(ahora)
                         self.para_medir = True
             else:
                 # Subiendo más o enderezando: la referencia ya no vale.
-                self.t_inclinado = None
-                self.ref_tam = None
+                self._olvidar_inclinado()
             self.motivo = "inclinado" if r.incl.estado != ENDEREZANDO else "enderezando"
             return ""
-        self.t_inclinado = None
-        self.ref_tam = None
+        if self.t_inclinado is not None or self.largo is not None or self.pies is not None:
+            self._olvidar_inclinado()
 
         # --- recto: control -------------------------------------------
         if nueva:
@@ -1503,6 +1639,9 @@ def main() -> int:
                    help="solo lectura: muestra rt/sportmodestate 10 s y sale")
     p.add_argument("--probar-inclinacion", action="store_true",
                    help="robot de pie: BalanceStand + Euler max_rad cada 0.1 s, vuelve a 0 (signo)")
+    p.add_argument("--probar-aviso", action="store_true",
+                   help="NO mueve el robot: parpadeo de la luz y ladrido (sube el wav si "
+                        "falta), con los codigos; para comprobar aviso_listo")
     p.add_argument("--mantener", type=float, default=3.0,
                    help="con --probar-inclinacion: segundos inclinado por ciclo (ademas de "
                         "t_inclinar_s)")
@@ -1525,7 +1664,8 @@ def main() -> int:
                "pitch_max_rad": abs(float(ci["max_rad"]))}
 
     mueve = not args.dry_run and not args.estado
-    necesita_dds = args.estado or mueve or args.source == "robot" or args.probar_inclinacion
+    necesita_dds = (args.estado or mueve or args.source == "robot" or args.probar_inclinacion
+                    or args.probar_aviso)
 
     print("uc13 — gestos + seguimiento a 2 m")
     print(f"  modo    : {args.mode} (domain {domain}, {iface})")
@@ -1552,6 +1692,11 @@ def main() -> int:
 
     if args.estado:
         return modo_estado(estado)
+    if args.probar_aviso:
+        if args.mode != "real" or args.dry_run:
+            print("--probar-aviso es para el robot: --mode real, sin --dry-run")
+            return 2
+        return probar_aviso(cfg.get("aviso_listo"), UC)
 
     if mueve:
         print("  ROBOT FISICO. Confirma:")
@@ -1600,6 +1745,7 @@ def main() -> int:
     signal.signal(signal.SIGINT, lambda *_: PARAR.__setitem__("flag", True))
 
     robot = None
+    aviso: AvisoListo | None = None
     conf = Confirmador(cfg["gestos"]["frames_necesarios"], bool(acc.get("rearmar", True)))
     # Seguir solo a quien hizo las dos manos (perception/identidad.py).
     identidad = Identidad(cfg.get("identidad") or {"activa": False})
@@ -1616,6 +1762,9 @@ def main() -> int:
     max_est = float(seg["estado_max_edad_s"])
     cada_n = max(1, int(cfg.get("mediapipe_cada_n_andando", 1)))
     cal = deque(maxlen=30)
+    # vel: última velocidad mandada con la conexión sana (la que el robot
+    # mantiene si se corta). perdida: ahora mismo sin imagen ni estado.
+    conexion = {"perdida": False, "veces": 0, "vel": (0.0, 0.0)}
 
     if args.show:
         import cv2
@@ -1625,6 +1774,10 @@ def main() -> int:
         robot = Robot(salida, estado, acc, ce, ci, args.dry_run)
         seguidor = Seguidor(robot, cs, c["commands"], ci)
         print(f"salida: {salida.nombre}")
+        aviso = AvisoListo(cfg.get("aviso_listo"), real=isinstance(salida, SalidaRobot),
+                           raiz=UC, timeout_s=float(seg["timeout_sport_s"]))
+        for linea in aviso.preparar():
+            print(f"  {linea}")
         print(f"estado inicial: {robot.postura()}")
         print("\nen marcha. Una mano = levantarse | dos manos = seguir / parar |")
         print("T = saludar (quieto) o parar (siguiendo) | cruzados = tumbarse |")
@@ -1637,11 +1790,14 @@ def main() -> int:
         t_cal = t0
         sin_nueva: Counter = Counter()
         fin_cooldown = 0.0
+        fin_avisado = 0.0          # fin_cooldown del que ya se ha avisado
         pendiente: str | None = None
         ultima = "-"
         pose = Pose(visible=False)
         persona = Persona(visible=False)
         candidatos: list[Persona] = []
+        piernas: tuple[float | None, float | None] | None = None
+        pies: float | None = None
         imagen_vista = None
         hueco = 0.0
         n_img = 0
@@ -1681,6 +1837,16 @@ def main() -> int:
                     if (identidad.activa and pose.visible
                             and not (persona.visible and centro_dentro(pose.caja, persona.caja))):
                         pose.gesto = NINGUNO
+                # Para notar si la persona se mueve con el robot inclinado:
+                # caderas y tobillos de SU pose (no cambian al levantar los
+                # brazos) y, si no se ven, el borde de abajo de su caja (pies).
+                piernas = None
+                if (pose.visible and pose.piernas is not None
+                        and (not identidad.activa
+                             or (persona.visible and centro_dentro(pose.caja, persona.caja)))):
+                    piernas = pose.piernas
+                pies = (float(persona.caja[3]) / imagen.shape[0]
+                        if persona.visible and persona.caja is not None else None)
                 imagen_vista = imagen
                 # Calibración de tam: solo con el cuerpo recto (inclinado no vale).
                 if persona.visible and persona.tam is not None and robot.incl.recto_y_estable():
@@ -1688,7 +1854,10 @@ def main() -> int:
             else:
                 sin_nueva[det.motivo_sin_imagen] += 1
                 if ahora - t_ultima_img > float(seg["sin_imagen_salir_s"]):
-                    print("\nla camara ha dejado de dar imagen")
+                    if conexion["perdida"]:
+                        print("\nsin conexion con el robot (ni imagen ni estado): salgo")
+                    else:
+                        print("\nla camara ha dejado de dar imagen")
                     break
 
             # ---- watchdog: imagen y estado ----------------------------
@@ -1709,6 +1878,8 @@ def main() -> int:
 
             # ---- inclinación: en reposo, Euler reenviado cada 0.1 s ------
             # Siguiendo parado (vx = 0, wz ~ 0 más de 1 s) o QUIETO de pie.
+            if sano:
+                robot.rebalancear(ahora)
             if sano and not robot.siguiendo():
                 robot.balance_quieto(ahora)
             if (sano and robot.incl.recto_y_estable() and robot.puede_inclinarse(ahora)
@@ -1718,17 +1889,37 @@ def main() -> int:
             if sano:
                 robot.comprobar_inclinacion(ahora)
 
+            # ---- conexión perdida: ni imagen ni estado ------------------
+            # Desde el PC ya no se puede parar el robot: el Move(0,0,0) de la
+            # parada se manda, pero sin conexión no llega.
+            if not img_ok and not est_ok:
+                if not conexion["perdida"]:
+                    conexion["perdida"] = True
+                    conexion["veces"] += 1
+                    aviso_conexion_perdida(robot, conexion["vel"],
+                                           min(ahora - t_ultima_img, edad_est))
+            elif sano and conexion["perdida"]:
+                conexion["perdida"] = False
+                print("\n  conexion recuperada (imagen y estado del robot llegan otra vez)")
+
             # ---- seguimiento (velocidad de este ciclo) ----------------
-            r_seg = seguidor.paso(ahora, sano, persona, nueva, postura)
+            r_seg = seguidor.paso(ahora, sano, persona, nueva, postura, piernas, pies)
+            if sano:
+                conexion["vel"] = (robot.vx, robot.wz)
             if r_seg:
                 print(f"\n  deja de seguir: {r_seg}")
                 rr = robot.parar_seguimiento()
                 print(f"  resultado: {MENSAJES.get(rr, rr)}")
                 ultima = f"auto: parar ({r_seg})"
+                fin_cooldown = time.monotonic() + float(acc["cooldown_s"])
             if identidad.activa and not robot.siguiendo():
                 identidad.olvidar()
                 print("  ya no sigue: olvido la firma")
-                fin_cooldown = time.monotonic() + float(acc["cooldown_s"])
+
+            # ---- aviso: se acaba el cooldown, vuelve a aceptar gestos ---
+            if fin_cooldown > fin_avisado and time.monotonic() >= fin_cooldown:
+                fin_avisado = fin_cooldown
+                aviso.avisar()
 
             if not nueva:
                 time.sleep(0.005)
@@ -1757,6 +1948,8 @@ def main() -> int:
                       f"d={_f(seguidor.d, '.2f')}m marcha={'si' if seguidor.control.en_marcha else 'no'} "
                       f"atras={'si' if seguidor.control.atras else 'no'} "
                       f"vx={robot.vx:+.2f} wz={robot.wz:+.2f} cuerpo={robot.incl.estado} "
+                      f"piernas={_f(piernas[1] if piernas else None, '.3f')}"
+                      f"/{_f(seguidor.ref_largo, '.3f')} "
                       f"pitch_cmd={robot.incl.cmd:+.2f} imu={_f(_imu_grados(estado), '+.1f')} "
                       f"ms_yolo={persona.ms:.0f} ms_mp={ms_mp:.0f} "
                       f"repetidas={sin_nueva['repetida']} fallos={sin_nueva['fallo']}")
@@ -1902,7 +2095,9 @@ def main() -> int:
         signal.signal(signal.SIGINT, lambda *_: print("\n  ya estoy parando..."))
         print("\n\nparando...")
         if robot is not None:
-            cerrar(robot)
+            cerrar(robot, conexion["perdida"])
+        if aviso is not None:
+            aviso.cerrar()
         det.cerrar()
         if args.show:
             import cv2
@@ -1914,6 +2109,8 @@ def main() -> int:
     if n:
         print(f"persona (YOLO) visible el {100 * n_persona / n:.0f} % del tiempo")
     print(f"acciones lanzadas: {dict(lanzadas) or '-'} | ignoradas: {dict(ignoradas) or '-'}")
+    if conexion["veces"]:
+        print(f"[!!] conexion con el robot perdida {conexion['veces']} vez/veces")
 
     if args.log and filas:
         sha = git_sha()
@@ -1973,9 +2170,30 @@ def _imu_grados(estado) -> float | None:
     return None if p is None else math.degrees(p)
 
 
-def cerrar(robot: Robot) -> None:
+def aviso_conexion_perdida(robot: Robot, vel: tuple[float, float], segundos: float) -> None:
+    """Se ha cortado la comunicación con el robot (ni imagen ni estado). Lo
+    que se mande desde aquí no llega: decir la verdad y qué hacer."""
+    vx, wz = vel
+    andando = robot.siguiendo() and (vx != 0.0 or wz != 0.0)
+    con_oa = getattr(robot.salida, "oa", None) is not None
+    print(f"\n  [!!] CONEXION PERDIDA con el robot: ni imagen ni estado desde hace "
+          f"{segundos:.1f} s. Lo que mande desde aqui (Move 0, StopMove) NO llega.")
+    if andando:
+        print(f"  [!!] La ultima orden era vx={vx:+.2f} m/s wz={wz:+.2f} rad/s y el robot "
+              + ("la MANTIENE (evitar obstaculos: tampoco hace caso al joystick)"
+                 if con_oa else "puede seguir con ella")
+              + ".\n  [!!] COGE EL ROBOT o apagalo. Mira el cable de red.")
+    else:
+        print("  [!!] Estaba parado. Mira el cable de red; si se mueve, cogelo o apagalo.")
+
+
+def cerrar(robot: Robot, sin_conexion: bool = False) -> None:
     """Cierre: Euler 0 (esperar IMU); si seguía y está recto, Move(0,0,0) +
-    StopMove; después, el cierre seguro de uc12."""
+    StopMove; después, el cierre seguro de uc12. sin_conexion: se intenta
+    igual (por si vuelve), pero se avisa de que probablemente no llega."""
+    if sin_conexion:
+        print("  [!!] SIN CONEXION con el robot: lo que sigue probablemente NO llega. "
+              "Si el robot se mueve, cogelo o apagalo.")
     if not robot.incl.recto_y_estable():
         robot.enderezar()
     if robot.siguiendo():
@@ -2002,8 +2220,9 @@ def cerrar(robot: Robot) -> None:
         except Exception as e:
             print(f"fallo al tumbar: {e}. USA EL MANDO: L2+B")
     soltar = getattr(robot.salida, "soltar_obstaculos", None)
-    if soltar:
-        soltar()
+    if soltar and not soltar() and sin_conexion:
+        print("  [!!] Se corto la conexion con evitar obstaculos encendido: el robot puede "
+              "seguir con la ultima velocidad y sin hacer caso al mando. Apagalo si se mueve.")
 
 
 if __name__ == "__main__":
