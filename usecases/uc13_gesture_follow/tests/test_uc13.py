@@ -628,6 +628,11 @@ class SportFalso:
     # BalanceStand, los Euler devuelven 0 pero el cuerpo no se mueve.
     balances_sin_efecto = 0
     euler_sin_efecto = False
+    # Hipotesis del log 2026-12-01T091921: tras StopMove, el siguiente
+    # BalanceStand no tiene efecto (siguiendo, los reintentos no inclinaban).
+    stopmove_anula = False
+    hello_codigo = 0           # 3104 = la respuesta no llega a tiempo
+    recto_retardo_s = 0.0      # la IMU tarda esto en volver a 0 tras Euler 0
 
     def __init__(self):
         N_SPORT["n"] += 1
@@ -647,7 +652,11 @@ class SportFalso:
         SportFalso.euler_sin_efecto = SportFalso.balances_sin_efecto > 0
         SportFalso.balances_sin_efecto = max(0, SportFalso.balances_sin_efecto - 1)
         return 0
-    def StopMove(self): self._r("StopMove"); return 0
+    def StopMove(self):
+        self._r("StopMove")
+        if SportFalso.stopmove_anula:
+            SportFalso.balances_sin_efecto = max(1, SportFalso.balances_sin_efecto)
+        return 0
     def StandDown(self): self._r("StandDown"); self._set(0.07); return 0
     def RiseSit(self):
         self._r("RiseSit")
@@ -657,7 +666,7 @@ class SportFalso:
     def Hello(self):
         self._r("Hello"); self._set(0.275)
         threading.Timer(0.2, self._set, (0.31,)).start()
-        return 0
+        return SportFalso.hello_codigo
     def Move(self, vx, vy, wz): self._r("Move", vx, vy, wz); return 0
     euler_codigo = 0         # 3203 = el robot no implementa Euler
     # Modelo de la IMU de rt/lowstate para --probar-inclinacion (apagado por
@@ -676,7 +685,15 @@ class SportFalso:
         if time.monotonic() >= SportFalso.ignorar_hasta:
             SportFalso.hist_euler.append((time.monotonic(), p))
         if not SportFalso.imu_muerta and not SportFalso.euler_sin_efecto:
-            SportFalso.pitch = p
+            if p == 0.0 and SportFalso.recto_retardo_s > 0 and SportFalso.pitch != 0.0:
+                if not getattr(SportFalso, "_t_recto", None):
+                    SportFalso._t_recto = threading.Timer(
+                        SportFalso.recto_retardo_s,
+                        lambda: (setattr(SportFalso, "pitch", 0.0),
+                                 setattr(SportFalso, "_t_recto", None)))
+                    SportFalso._t_recto.start()
+            else:
+                SportFalso.pitch = p
         return 0
     def Sit(self): self._r("Sit"); return 0
     def GetApiVersion(self): return "1.0.0.1"
@@ -932,6 +949,8 @@ def ejecutar_main(guion, altura=0.31, congelar_desde=None, estado_cfg=None,
     SportFalso.altura, SportFalso.rechazar = altura, False
     SportFalso.pitch, SportFalso.imu_muerta = 0.0, False
     SportFalso.balances_sin_efecto, SportFalso.euler_sin_efecto = 0, False
+    SportFalso.stopmove_anula, SportFalso.hello_codigo = False, 0
+    SportFalso.recto_retardo_s, SportFalso._t_recto = 0.0, None
     REG.clear()
     N_SPORT["n"] = 0
     est = EstadoFalso(CE)
@@ -1205,6 +1224,24 @@ check(f"reintento {maxr}/{maxr}" in out and f"tras {maxr} reintentos" in out
       and f"reintento {maxr + 1}/" not in out, "J3: reintentos sin tope")
 print(f"  J3. IMU muerta: {maxr} reintentos y se queda inclinado")
 
+# --- J4. siguiendo: anda, para y la 1a inclinacion no tiene efecto (tras
+# StopMove). El reintento es SOLO BalanceStand (sin Move ni StopMove) y se inclina.
+guion = [("dos_manos", 1.3, 2.0, 0.0), ("auto", 2.0, LEJOS, 0.0), ("auto", 9.0, 2.0, 0.0)]
+codigo, out, reg = ejecutar_main(guion, durante=lambda t0: setattr(SportFalso, "stopmove_anula", True))
+check("reintento 1/" in out, "J4: siguiendo no detecta que no se ha inclinado")
+eu_inc = [t for t, n, a in reg if n == "Euler" and a[1] != 0.0]
+mv_nz = [t for t, a in moves(reg) if a[0] or a[2]]
+t_mv_fin = max(mv_nz, default=0.0)
+bals = [t for t, n, _ in reg if n == "BalanceStand" and t > t_mv_fin]
+check(len(bals) >= 2, f"J4: {len(bals)} BalanceStand tras parar")
+if len(bals) >= 2:
+    entre = [n for t, n, _ in reg if bals[0] < t < bals[1] and n in ("Move", "StopMove")]
+    check(not entre, f"J4: el reintento manda {sorted(set(entre))} antes del BalanceStand")
+    check(any(t > bals[1] for t in eu_inc), "J4: tras el reintento no vuelve a inclinarse")
+check("reintento 2/" not in out, "J4: hace falta mas de un reintento")
+print(f"  J4. siguiendo, 1a inclinacion sin efecto tras StopMove: reintento solo con "
+      f"BalanceStand ({bals[1] - bals[0]:.2f} s despues) y se inclina")
+
 # --- K. quieto inclinado y cruzados: Euler 0 antes de StandDown ----------------
 guion = [("mano_i", 1.3, 2.0, 0.0), ("auto", 3.0, 2.0, 0.0), ("cruzados", 1.3, 2.0, 0.0),
          ("neutro", 0.5, 2.0, 0.0)]
@@ -1430,6 +1467,37 @@ g_off["saludo"]["activo"] = False
 codigo, out, reg = ejecutar_main(guion, cfg_extra={"gestos": g_off})
 check(len(hellos(reg)) == 1 and hellos(reg)[0] > 4.5, f"S5: Hello {hellos(reg)} con saludo off")
 print("  S5. saludo.activo false: saludar no hace nada; la T sigue haciendo Hello")
+
+# S6. Hello devuelve 3104 (el robot saluda pero la respuesta no llega a tiempo):
+# sigue la secuencia, BalanceStand y vuelve a inclinarse.
+guion = [("neutro", T_S, 2.0, 0.0), ("saludo", 2.0, 2.0, 0.0), ("neutro", 3.0, 2.0, 0.0)]
+codigo, out, reg = ejecutar_main(guion, durante=lambda t0: setattr(SportFalso, "hello_codigo", 3104))
+h = hellos(reg)
+t_bal = next((t for t, n, _ in reg if n == "BalanceStand" and h and t > h[0]), None)
+t_inc = next((t for t, n, a in reg if n == "Euler" and a[1] != 0.0 and t_bal and t > t_bal), None)
+check(len(h) == 1 and "3104" in out, f"S6: {len(h)} Hello / no avisa del 3104")
+check(t_bal is not None and t_inc is not None, "S6: tras Hello 3104 no hay BalanceStand o no se inclina")
+check("error:Hello" not in out, "S6: el 3104 sigue tratandose como error")
+print("  S6. Hello con 3104: avisa, sigue la secuencia (BalanceStand) y vuelve a inclinarse")
+
+# S7. La IMU tarda 1.0 s en volver a recto tras Euler 0: el Hello espera a verlo recto.
+RET = 1.0
+codigo, out, reg = ejecutar_main(guion, durante=lambda t0: setattr(SportFalso, "recto_retardo_s", RET))
+h = hellos(reg)
+eu = [(t, a[1]) for t, n, a in reg if n == "Euler"]
+t_e0 = None
+if h:
+    for t, p in eu:
+        if t >= h[0]:
+            break
+        if p != 0.0:
+            t_e0 = None
+        elif t_e0 is None:
+            t_e0 = t
+check(len(h) == 1 and t_e0 is not None and h[0] - t_e0 >= RET - 0.05,
+      f"S7: Hello {None if not h or t_e0 is None else round(h[0] - t_e0, 2)} s tras Euler 0 "
+      f"(la IMU tarda {RET} s)")
+print(f"  S7. IMU lenta ({RET} s): Hello {h[0] - t_e0:.2f} s despues del Euler 0, ya recto")
 
 # --- O. dry-run y --log ---------------------------------------------------------
 guion = [("dos_manos", 1.3, LEJOS, 0.0), ("neutro", 1.5, LEJOS, 0.0)]

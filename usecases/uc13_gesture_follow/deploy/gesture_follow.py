@@ -449,6 +449,9 @@ class Robot:
         self.pitch_base: float | None = None
         self.comprobada = True
         self.reintentos = 0
+        # Reintento pendiente: BalanceStand SOLO (sin Move ni StopMove) en
+        # cuanto esté recto. Ver rebalancear().
+        self.rebalance = False
 
     # -- postura -------------------------------------------------------
     def activo(self) -> bool:
@@ -480,6 +483,7 @@ class Robot:
             self.t_move_no_cero = time.monotonic()
             self.en_balance = False
             self.reintentos = 0
+            self.rebalance = False
         return codigo
 
     def puede_inclinarse(self, ahora: float) -> bool:
@@ -488,7 +492,8 @@ class Robot:
         desde el último BalanceStand. Esa espera (1 s) es la de
         --probar-inclinacion, la única condición que ha funcionado en el robot
         (2026-11-20); el primer Euler justo tras BalanceStand no se ha probado."""
-        return (self.incl.activa and self.en_balance and self.postura() == DE_PIE
+        return (self.incl.activa and self.en_balance and not self.rebalance
+                and self.postura() == DE_PIE
                 and self.vx == 0.0 and abs(self.wz) < 0.05
                 and ahora - self.t_move_no_cero >= float(self.ci["espera_quieto_s"])
                 and ahora - self.t_balance >= float(self.ci.get("espera_balance_s", 1.0)))
@@ -543,8 +548,26 @@ class Robot:
         print(f"\n  [!] no se ha inclinado (IMU {giro:+.1f} grados): reintento "
               f"{self.reintentos}/{maximo} (Euler 0 + BalanceStand)")
         self.incl.enderezar(ahora)
-        self.en_balance = False           # QUIETO: balance_quieto; siguiendo: Seguidor
-        self.t_balance_quieto = -1e9
+        # Sigue en BalanceStand: así Seguidor no manda Move(0,0,0) ni
+        # StopMove + BalanceStand (siguiendo, con eso el reintento tampoco
+        # inclinaba, log 2026-12-01T091921). rebalancear() manda solo
+        # BalanceStand en cuanto esté recto, como QUIETO (que sí funcionaba).
+        self.rebalance = True
+
+    def rebalancear(self, ahora: float) -> None:
+        """Reintento pendiente: BalanceStand solo, sin Move ni StopMove, en
+        cuanto el cuerpo esté recto. Si se ha movido, el reintento ya no vale
+        (el bucle normal hará su BalanceStand)."""
+        if not self.rebalance or not self.incl.recto_y_estable():
+            return
+        self.rebalance = False
+        if self.vx != 0.0 or abs(self.wz) >= 0.05 or self.postura() != DE_PIE:
+            return
+        try:
+            self._llamar("BalanceStand")
+        except Abortar as e:
+            print(f"  [!] BalanceStand del reintento: {e}")
+            self.en_balance = False
 
     def balance_quieto(self, ahora: float) -> None:
         """QUIETO de pie sin BalanceStand (p. ej. lo levantó el mando antes de
@@ -603,6 +626,7 @@ class Robot:
         elif nombre in ("StandDown", "StandUp", "RiseSit", "Hello"):
             self.en_balance = False
             self.reintentos = 0
+            self.rebalance = False
 
     def _dormir(self, clave: str, interrumpible: bool = True) -> None:
         if not dormir(float(self.c[clave]), interrumpible):
@@ -680,11 +704,42 @@ class Robot:
                              interrumpible=not forzar)
         return "ok"
 
+    def _esperar_recto_imu(self) -> None:
+        """Tras enderezar (por tiempos), espera a que la IMU lo confirme:
+        |pitch - pitch de antes de inclinarse| < comprobar.min_grados, como
+        mucho comprobar.recto_max_s. Sin IMU no espera. No decide nada más."""
+        cc = self.ci.get("comprobar") or {}
+        if self.simulado or self.virtual or not cc.get("activa", True):
+            return
+        base = self.pitch_base if self.pitch_base is not None else 0.0
+        umbral = float(cc.get("min_grados", 3.0))
+        fin = time.monotonic() + float(cc.get("recto_max_s", 1.0))
+        p = None
+        while time.monotonic() < fin:
+            p = self._pitch_imu()
+            if p is None or abs(math.degrees(p - base)) < umbral:
+                return
+            time.sleep(0.02)
+        print(f"  [!] la IMU aun no lo ve recto ({math.degrees(p - base):+.1f} grados): sigo")
+
     def saludar(self) -> str:
         """Euler 0, Hello, esperar, comprobar DE_PIE y BalanceStand (para poder
         volver a inclinarse y ver los gestos)."""
         self.enderezar()
-        self._llamar("Hello", {DE_PIE})
+        self._esperar_recto_imu()
+        try:
+            self._llamar("Hello", {DE_PIE})
+        except Abortar as e:
+            if str(e) != "error:Hello_codigo_3104":
+                raise
+            # 3104 = la respuesta RPC no llega a tiempo, pero el robot SÍ
+            # saluda (log 2026-12-01T091921: sube a 0.373 m y pitch -17.5).
+            # Se sigue la secuencia para acabar con BalanceStand.
+            print("  [!] Hello sin respuesta a tiempo (3104): el robot suele "
+                  "saludar igual; sigo (esperar, de pie, BalanceStand)")
+            self.en_balance = False
+            self.reintentos = 0
+            self.rebalance = False
         self._dormir("espera_hello_s", interrumpible=False)
         try:
             self._esperar_estado(DE_PIE, float(self.c["estable_s"]),
@@ -1620,6 +1675,8 @@ def main() -> int:
 
             # ---- inclinación: en reposo, Euler reenviado cada 0.1 s ------
             # Siguiendo parado (vx = 0, wz ~ 0 más de 1 s) o QUIETO de pie.
+            if sano:
+                robot.rebalancear(ahora)
             if sano and not robot.siguiendo():
                 robot.balance_quieto(ahora)
             if (sano and robot.incl.recto_y_estable() and robot.puede_inclinarse(ahora)

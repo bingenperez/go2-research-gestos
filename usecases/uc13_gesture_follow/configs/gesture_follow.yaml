@@ -199,6 +199,9 @@ inclinacion:
     tras_s: 0.8          # medido: 90 % a 0.31 s del primer Euler
     min_grados: 3.0      # inclinado gira ~12-13 grados
     reintentos_max: 3
+    # Antes del Hello: tras enderezar, esperar a que la IMU lo vea recto
+    # (menos de min_grados respecto a antes de inclinarse), como mucho esto.
+    recto_max_s: 1.0
 
 seguridad:
   imagen_max_edad_s: 0.5     # watchdog de imagen
