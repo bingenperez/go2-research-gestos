@@ -1048,9 +1048,11 @@ def ejecutar_main(guion, altura=0.31, congelar_desde=None, estado_cfg=None,
             g, d, lat = actual()
             if g is None:
                 return P.Pose(visible=False)
-            # Como la camara: mas lejos, esqueleto mas pequeño; lat mueve x.
+            # Como una camara: el tamaño en la imagen va como 1/distancia (no
+            # como tam_de, el ajuste lineal de la caja de YOLO, que es plano:
+            # 2 -> 2.6 m seria -11 % y en una camara es -23 %); lat mueve x.
             # (Solo neutro/auto: los gestos se prueban con el tamaño fijo.)
-            esc = dict(a=0.06 * tam_de(d) / tam_de(2.0), cx=0.5 + 0.5 * lat) if d else {}
+            esc = dict(a=0.06 * 2.0 / d, cx=0.5 + 0.5 * lat) if d else {}
             if g == "auto":
                 nariz = 0.02 + 0.01 * grados_arriba()
                 p = esqueleto("neutro", hy=nariz + 0.045, **esc)

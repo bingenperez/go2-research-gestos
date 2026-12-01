@@ -217,7 +217,9 @@ inclinacion:
   # (antes se usaba el alto de la caja de YOLO, que crece con los brazos
   # arriba: 2026-12-01, tam 0.91 -> 0.97 y se enderezaba). Si cambia, se
   # endereza y se vuelve a medir recto.
-  banda_piernas: 0.10    # cambio relativo del largo (2 m -> 2.2 m ~ 10 %)
+  # Cambio relativo del largo (2 m -> 2.25 m ~ 12 %). Era 0.10: el 2026-12-01
+  # al levantar los brazos (sin moverse) llego a +8.6 %, margen justo.
+  banda_piernas: 0.12
   # Sin piernas en la imagen: borde de abajo de la caja de YOLO (los pies),
   # en fraccion del alto de la imagen, y el lateral de la caja.
   banda_pies: 0.04

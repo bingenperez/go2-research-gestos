@@ -145,7 +145,7 @@ levanta el morro**: con +0.25 el morro bajó (2026-11-20).
 | `t_enderezar_s` | `0.7` | Euler 0 durante 0.7 s antes de volver a mandar `Move` (medido: recto en ~0.4 s) |
 | `espera_balance_s` | `1.0` | tras cualquier `BalanceStand`, espera antes del primer Euler (como en las pruebas que funcionaron) |
 | `espera_quieto_s` | `1.0` | tiempo en reposo antes de inclinarse |
-| `banda_piernas` | `0.10` | inclinado: cambio relativo del largo caderas → tobillos (MediaPipe) que indica que te acercas o alejas; el lateral de las caderas usa `lat_girar`. Levantar los brazos no cuenta |
+| `banda_piernas` | `0.12` | inclinado: cambio relativo del largo caderas → tobillos (MediaPipe) que indica que te acercas o alejas; el lateral de las caderas usa `lat_girar`. Levantar los brazos no cuenta |
 | `banda_pies` | `0.04` | inclinado y sin piernas visibles: cambio del borde de abajo de la caja de YOLO (pies) |
 
 ```

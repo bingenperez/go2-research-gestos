@@ -1099,7 +1099,7 @@ class Seguidor:
         ci = self.ci
         if self.largo is not None and self.ref_largo:
             cambio = self.largo / self.ref_largo - 1.0
-            if abs(cambio) > float(ci.get("banda_piernas", 0.10)):
+            if abs(cambio) > float(ci.get("banda_piernas", 0.12)):
                 return (f"piernas {self.ref_largo:.3f} -> {self.largo:.3f} "
                         f"({100 * cambio:+.0f} %)")
         elif self.pies is not None and self.ref_pies is not None:
