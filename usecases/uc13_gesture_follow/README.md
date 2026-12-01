@@ -195,6 +195,10 @@ encender, o tras un rato, no mueve nada aunque `BalanceStand` y todos los
 estudio. Sin efecto no hay riesgo (no se anda inclinado ni se depende de la
 IMU), pero esa vez el robot no mira hacia arriba.
 
+**Arreglo provisional (rama `inclinar-siempre`):** en la práctica el perro solo se inclinaba después del saludo (la segunda secuencia). Ahora, 0.8 s después de darse por inclinado, el bucle mira la IMU; si no ha girado al menos 3°, manda Euler 0, otro `BalanceStand` y se vuelve a inclinar (como mucho 3 veces seguidas; `inclinacion.comprobar` en el yaml). La IMU solo decide si se repite; la seguridad sigue siendo por tiempos. Sale en pantalla como `no se ha inclinado (IMU ...): reintento n/3`.
+
+Prueba del 2026-12-01 (`2026-12-01T091921`): siguiendo, los reintentos tampoco inclinaban (IMU −0,5° en vez de −13°), porque `Seguidor` mandaba `Move(0,0,0)` y luego `StopMove` + `BalanceStand`; quieto, el reintento (solo `BalanceStand`) sí funcionaba. Ahora el reintento es **solo `BalanceStand`** en cuanto está recto, también siguiendo (`rebalancear`). Antes del Hello, tras enderezar se espera a que la IMU lo vea recto (como mucho `comprobar.recto_max_s`). Un Hello con código 3104 (respuesta tarde; el robot saluda igual) ya no corta la secuencia: se espera, se comprueba de pie y `BalanceStand`.
+
 Para estudiarlo, `--probar-inclinacion` **mide en el tiempo** con la IMU de
 `rt/lowstate` (si no llega, la de `sportmodestate`) a ~50 Hz. La IMU solo
 mide; no decide nada. Por cada ciclo dice:

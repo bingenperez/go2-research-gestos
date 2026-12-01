@@ -92,7 +92,9 @@ acciones:
 # seguir se olvida. Umbrales SIN MEDIR en el robot: ver id_d en --debug.
 identidad:
   activa: true
-  umbral: 0.5            # distancia Bhattacharyya maxima (0 = igual, 1 = nada que ver)
+  # 0.5 -> 0.65 (prueba 2026-12-01, salida.txt): al reaparecer, la persona
+  # seguida sacaba 0.51-0.59 y se descartaba; la otra persona, >= 0.75.
+  umbral: 0.65           # distancia Bhattacharyya maxima (0 = igual, 1 = nada que ver)
   peso_abajo: 0.7        # andando a 2 m solo se ven piernas: manda la franja de abajo
   arriba: [0.15, 0.5]    # franja de la camiseta, en fraccion del alto de la caja
   abajo_desde: 0.55      # pantalon y zapatos: de aqui al final de la caja
@@ -212,6 +214,19 @@ inclinacion:
   # se compara tam inclinado con el tam inclinado de referencia: si cambia
   # mas que esto, o |lateral| > lat_girar, se endereza y se vuelve a medir.
   banda_tam: 0.04
+  # Primera secuencia sin efecto: tras encender o tras un rato el robot
+  # responde 0 a todo pero no se inclina (y solo se inclinaba tras el Hello).
+  # tras_s despues de darse por inclinado se mira la IMU; si no ha girado
+  # min_grados: Euler 0, otro BalanceStand y se vuelve a inclinar. La IMU solo
+  # decide si se repite; la seguridad sigue siendo por tiempos.
+  comprobar:
+    activa: true
+    tras_s: 0.8          # medido: 90 % a 0.31 s del primer Euler
+    min_grados: 3.0      # inclinado gira ~12-13 grados
+    reintentos_max: 3
+    # Antes del Hello: tras enderezar, esperar a que la IMU lo vea recto
+    # (menos de min_grados respecto a antes de inclinarse), como mucho esto.
+    recto_max_s: 1.0
 
 seguridad:
   imagen_max_edad_s: 0.5     # watchdog de imagen
