@@ -10,8 +10,8 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy"))
 
-from audio import (SR_ROBOT, SR_VAD, TROZO_VAD, CortadorFrases, limpiar_para_voz,  # noqa: E402
-                   mono_a_robot, robot_a_mono16k, tono, trocear_frases)
+from audio import (SR_ROBOT, SR_VAD, TROZO_VAD, CortadorFrases, eco_por_frase,  # noqa: E402
+                   limpiar_para_voz, mono_a_robot, robot_a_mono16k, tono, trocear_frases)
 
 
 def test_robot_a_mono16k_estereo():
@@ -112,6 +112,11 @@ def test_limpiar_para_voz():
     assert limpiar_para_voz("**Hola** 🐶 ¿qué tal?\n- uno") == "Hola ¿qué tal? uno"
 
 
+def test_limpiar_quita_cjk():
+    assert limpiar_para_voz("hasta enero de dos mil veint五.") == "hasta enero de dos mil veint."
+    assert limpiar_para_voz("años, ñandú, pingüino") == "años, ñandú, pingüino"
+
+
 def test_buscar_pitidos():
     # importa voice_chat sin modelos ni robot (solo numpy/yaml en el import)
     from voice_chat import buscar_pitidos
@@ -124,6 +129,16 @@ def test_buscar_pitidos():
     oidos = buscar_pitidos(x, 2500)
     assert len(oidos) == 2
     assert abs(oidos[0] - 1.0) < 0.05 and abs(oidos[1] - 4.0) < 0.05
+
+
+def test_eco_por_frase_distingue_oida_de_perdida():
+    # 20 s de fondo; "voz" del robot (ruido fuerte) solo en la 2a frase, 0.37 s tarde
+    rng = np.random.default_rng(1)
+    x = rng.normal(0, 0.01, SR_VAD * 20).astype(np.float32)
+    i = int((8.0 + 0.37) * SR_VAD)
+    x[i:i + 3 * SR_VAD] += rng.normal(0, 0.1, 3 * SR_VAD).astype(np.float32)
+    perdida, oida = eco_por_frase(x, [(2.0, 3.0), (8.0, 3.0)])
+    assert perdida < 3 and oida > 15
 
 
 if __name__ == "__main__":

@@ -138,4 +138,33 @@ def limpiar_para_voz(texto: str) -> str:
     texto = re.sub(r"[*_#`>~|]+", "", texto)
     texto = re.sub(r"^\s*[-•]\s+", "", texto, flags=re.M)
     texto = re.sub(r"[\U0001F300-\U0001FAFF☀-➿]", "", texto)
+    # CJK, kana y hangul: el LLM a veces cuela uno ("veint五", 2026-12-02)
+    texto = re.sub(r"[぀-ヿ㐀-䶿一-鿿가-힯豈-﫿]", "", texto)
     return re.sub(r"\s+", " ", texto).strip()
+
+
+# ===========================================================================
+RETARDO_ECO_S = 0.37          # altavoz del robot -> su micro (medido con `eco`)
+
+
+def eco_por_frase(mic16k: np.ndarray, frases: list[tuple[float, float]],
+                  retardo: float = RETARDO_ECO_S, umbral_db: float = 6.0) -> list[float]:
+    """dB sobre el fondo del micro del robot mientras sonaba cada frase.
+
+    `frases`: (inicio_s, duracion_s) relativos a la primera muestra del micro,
+    contando desde que se empezo a ENVIAR. El fondo es el percentil 20 de la
+    envolvente de todo el audio (la mediana falla si casi todo es voz). Una
+    frase que de verdad sonó queda >= `umbral_db` por encima (11-19 dB
+    medidos); una que el robot no reprodujo, ~0 dB."""
+    n = 320                                                    # 20 ms
+    trozos = len(mic16k) // n
+    if trozos == 0:
+        return [float("nan")] * len(frases)
+    env = np.sqrt(np.mean(mic16k[:trozos * n].astype(np.float64).reshape(trozos, n) ** 2, axis=1))
+    fondo = float(np.percentile(env, 20)) + 1e-9
+    res = []
+    for ini, dur in frases:
+        a, b = int((ini + retardo) * 50), int((ini + retardo + dur) * 50)
+        seg = env[max(a, 0):min(max(b, 0), trozos)]
+        res.append(float(20 * np.log10(np.percentile(seg, 75) / fondo)) if len(seg) else float("nan"))
+    return res

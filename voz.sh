@@ -35,7 +35,12 @@ TTY=(-i)
 [[ -t 0 && -t 1 ]] && TTY=(-it)
 # WebRTC no usa DDS: las ordenes se saltan el entrypoint (configura DDS e
 # imprime "modo sim", que aqui confunde). `shell` lo mantiene.
-DOCKER=(docker run --rm "${TTY[@]}" --network host
+# GPU para Whisper si Docker tiene el runtime de NVIDIA (nvidia-container-toolkit).
+GPU=()
+if docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q nvidia; then
+    GPU=(--gpus all)
+fi
+DOCKER=(docker run --rm "${TTY[@]}" --network host "${GPU[@]}"
         --user "$(id -u):$(id -g)" -e HOME=/tmp/voz-home
         -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONUNBUFFERED=1
         -v "$PWD":/workspace -w /workspace)

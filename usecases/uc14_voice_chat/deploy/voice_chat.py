@@ -47,6 +47,7 @@ from audio import (SR_ROBOT, SR_VAD, TROZO_VAD, CortadorFrases, limpiar_para_voz
                    mono_a_robot, robot_a_mono16k, tono, trocear_frases)
 
 CONFIG = AQUI.parent / "configs" / "voice_chat.yaml"
+ERROR_HABLADO = "Perdona, ahora mismo no puedo contestar. Prueba otra vez en un momento."
 USECASE = "uc14_voice_chat"
 
 # Lo que Whisper "oye" en el silencio o el ruido (alucinaciones tipicas en es).
@@ -117,6 +118,21 @@ def escribir_manifest(d: Path, tag: str, cfg: dict, extra: dict) -> None:
 # ===========================================================================
 # Modelos (cargan una vez; tardan unos segundos)
 # ===========================================================================
+def elegir_dispositivo(cfg_wh: dict) -> tuple[str, str]:
+    """('cuda'|'cpu', compute_type). auto: cuda si ctranslate2 ve una GPU."""
+    import ctranslate2
+    disp = str(cfg_wh.get("dispositivo", "auto")).lower()
+    if disp == "auto":
+        try:
+            disp = "cuda" if ctranslate2.get_cuda_device_count() > 0 else "cpu"
+        except Exception:
+            disp = "cpu"
+    tipo = str(cfg_wh.get("tipo", "auto")).lower()
+    if tipo == "auto":
+        tipo = "float16" if disp == "cuda" else "int8"
+    return disp, tipo
+
+
 class Oido:
     """VAD + Whisper."""
 
@@ -129,10 +145,11 @@ class Oido:
         self.vad = load_silero_vad(onnx=True)
         self.cortador = CortadorFrases(**cfg_vad)
         self.cfg_wh = cfg_wh
+        self.dispositivo, tipo = elegir_dispositivo(cfg_wh)
         self.whisper = WhisperModel(str(cfg_wh.get("modelo", "small")),
-                                    device=str(cfg_wh.get("dispositivo", "cpu")),
-                                    compute_type=str(cfg_wh.get("tipo", "int8")),
+                                    device=self.dispositivo, compute_type=tipo,
                                     cpu_threads=int(cfg_wh.get("hilos", 8)))
+        self.descripcion = f"whisper {cfg_wh.get('modelo', 'small')} en {self.dispositivo} ({tipo})"
         self.pendiente = np.zeros(0, dtype=np.float32)
         # calentar: la primera transcripcion es mas lenta
         self.transcribir(np.zeros(SR_VAD, dtype=np.float32))
@@ -189,8 +206,9 @@ class Voz:
 # Conexion con el robot
 # ===========================================================================
 async def conectar(cfg: dict, con_altavoz: bool = True):
-    from unitree_webrtc_connect import (AesKeyRequiredError, QueuedAudioTrack,
-                                        UnitreeWebRTCConnection, WebRTCConnectionMethod)
+    from pista import PistaSinSilencio
+    from unitree_webrtc_connect import (AesKeyRequiredError, UnitreeWebRTCConnection,
+                                        WebRTCConnectionMethod)
     ip = os.environ.get("UNITREE_ROBOT_IP") or str(cfg["robot"]["ip"])
     clave = os.environ.get("UNITREE_AES_128_KEY") or None
     print(f"Conectando por WebRTC a {ip} (clave AES: {'si' if clave else 'no'})...")
@@ -204,9 +222,37 @@ async def conectar(cfg: dict, con_altavoz: bool = True):
         raise SystemExit(2)
     pista = None
     if con_altavoz:
-        pista = QueuedAudioTrack(warmup=float(cfg["robot"].get("calentamiento_s", 9.0)))
+        pista = PistaSinSilencio(warmup=float(cfg["robot"].get("calentamiento_s", 9.0)),
+                                 ruido_dbfs=cfg["robot"].get("ruido_fondo_dbfs", -60.0))
         conn.pc.addTrack(pista)
     return conn, pista
+
+
+TEMA_ESTADO_AUDIO = "rt/audiohub/player/state"     # RTC_TOPIC["AUDIO_HUB_PLAY_STATE"]
+
+
+def vigilar_audio_robot(conn, ruta_log: Path | None, t0: float, imprimir: bool = True) -> None:
+    """Apunta cada cambio del estado del reproductor del robot. Sirve para ver
+    si algo del propio robot (asistente de voz, avisos) se queda el altavoz:
+    a ratos el robot ignora nuestro audio ~30 s (2026-12-02)."""
+    ultimo = [None]
+
+    def cb(msg):
+        datos = msg.get("data") if isinstance(msg, dict) else msg
+        texto = json.dumps(datos, ensure_ascii=False, sort_keys=True)[:400]
+        if texto == ultimo[0]:
+            return
+        ultimo[0] = texto
+        linea = f"{time.monotonic() - t0:8.2f} s  {texto}"
+        if imprimir:
+            print(f"       [audio del robot] {texto[:160]}", flush=True)
+        if ruta_log is not None:
+            with ruta_log.open("a") as f:
+                f.write(linea + "\n")
+    try:
+        conn.datachannel.pub_sub.subscribe(TEMA_ESTADO_AUDIO, cb)
+    except Exception as e:
+        print(f"  (no puedo vigilar el estado de audio del robot: {e})")
 
 
 def calentamiento_restante(pista, cfg: dict, t_conexion: float) -> float:
@@ -342,13 +388,14 @@ async def cmd_eco(cfg: dict, args) -> int:
     envios = []
     try:
         await asyncio.sleep(calentamiento_restante(pista, cfg, t_con) + 1.0)
+        print(f"relleno de silencios: {cfg['robot'].get('ruido_fondo_dbfs')} dBFS; hueco {args.hueco} s")
         for _ in range(args.pitidos):
             pcm = mono_a_robot(tono(FREC_ECO, 0.3, amplitud=0.5), SR_ROBOT)
             fut = pista.enqueue_pcm(pcm)
             # el futuro acaba al mandar la ULTIMA muestra: el inicio es 0.3 s antes
             await fut
             envios.append(time.monotonic() - 0.3)
-            await asyncio.sleep(3.7)
+            await asyncio.sleep(args.hueco)
         await asyncio.sleep(args.cola)
     finally:
         conn.audio.switchAudioChannel(False)
@@ -388,6 +435,13 @@ class Chat:
         self.resampler = None
         self.log_csv = log_csv
         self.turnos = 0
+        # Todo el micro (16 kHz s16) y cada frase enviada: para comprobar con el
+        # eco que el robot la ha reproducido de verdad (a ratos no lo hace).
+        self.mic: list[np.ndarray] = []
+        self.mic_n = 0
+        self.t_mic0: float | None = None
+        self.frases: list[dict] = []
+        self.umbral_eco_db = float(cfg["eco"].get("umbral_oido_db", 6.0))
 
     def empezar_a_escuchar(self) -> None:
         self.oido.reiniciar()
@@ -395,19 +449,54 @@ class Chat:
         print("\n[escuchando...]", flush=True)
 
     async def al_recibir(self, frame) -> None:
-        # Medio duplex: mientras piensa o habla, el micro no cuenta (no se oye a si mismo).
-        if not self.escuchando:
-            return
         import av
         if self.resampler is None:
             self.resampler = av.AudioResampler(format="flt", layout="mono", rate=SR_VAD)
         x = [f.to_ndarray().reshape(-1) for f in self.resampler.resample(frame)]
         if not x:
             return
-        for frase in self.oido.meter(np.concatenate(x).astype(np.float32)):
+        x = np.concatenate(x).astype(np.float32)
+        if self.t_mic0 is None:
+            self.t_mic0 = time.monotonic()
+        self.mic.append(np.clip(x * 32767, -32768, 32767).astype(np.int16))
+        self.mic_n += len(x)
+        # Medio duplex: mientras piensa o habla, el micro no cuenta para el VAD
+        # (no se oye a si mismo), aunque se sigue guardando para el eco.
+        if not self.escuchando:
+            return
+        for frase in self.oido.meter(x):
             self.escuchando = False
             asyncio.get_running_loop().create_task(self.turno(frase, time.monotonic()))
             break
+
+    def comprobar_eco(self, frases_turno: list[dict]) -> int:
+        """¿Ha sonado cada frase? Mira el micro del robot (que oye su altavoz).
+        Avisa en pantalla de las que no y devuelve cuantas."""
+        from audio import eco_por_frase
+        if self.t_mic0 is None or not frases_turno:
+            return 0
+        ventana = 120 * SR_VAD                              # ultimos 2 min bastan
+        mic = np.concatenate(self.mic)[-ventana:].astype(np.float32) / 32768
+        t_ini_mic = self.t_mic0 + (self.mic_n - len(mic)) / SR_VAD
+        pares = [(f["t_enviado"] - f["dur"] - t_ini_mic, f["dur"]) for f in frases_turno if "t_enviado" in f]
+        dbs = eco_por_frase(mic, pares)
+        malas = [i for i, d in enumerate(dbs) if not d >= self.umbral_eco_db]
+        for f, d in zip(frases_turno, dbs):
+            f["eco_db"] = d
+            f["t_rel_s"] = f.get("t_enviado", 0) - f["dur"] - self.t_mic0
+            self.frases.append(f)
+        if malas:
+            print(f"       [!] el robot NO ha reproducido {len(malas)} de {len(dbs)} frases "
+                  f"(eco {', '.join(f'{dbs[i]:+.0f}' for i in malas)} dB; si suena, >= +{self.umbral_eco_db:.0f})",
+                  flush=True)
+        return len(malas)
+
+    def guardar(self, d: Path) -> None:
+        if self.mic:
+            guardar_wav(d / "micro_16k.wav", np.concatenate(self.mic), SR_VAD, 1)
+        (d / "frases_eco.json").write_text(json.dumps(
+            [{k: (float(v) if isinstance(v, (float, np.floating)) else v) for k, v in f.items()}
+             for f in self.frases], indent=1))
 
     async def turno(self, frase: np.ndarray, t_corte: float) -> None:
         loop = asyncio.get_running_loop()
@@ -419,7 +508,15 @@ class Chat:
                 print(f"  (nada claro en {len(frase) / SR_VAD:.1f} s de audio)")
                 return
             print(f"Tú:    {texto}", flush=True)
-            res = await hablar_respuesta(self.conv, self.voz, texto, self.pista.enqueue_pcm)
+            frases_turno: list[dict] = []
+
+            def encolar(pcm):
+                info = {"dur": len(pcm) / 4 / SR_ROBOT}
+                fu = self.pista.enqueue_pcm(pcm)
+                fu.add_done_callback(lambda _f: info.__setitem__("t_enviado", time.monotonic()))
+                frases_turno.append(info)
+                return fu
+            res = await hablar_respuesta(self.conv, self.voz, texto, encolar)
             lat = {"stt_s": t_texto - t_fin_voz,
                    "llm_primer_trozo_s": (res["t_primer_trozo"] or t_texto) - t_fin_voz,
                    "primer_audio_s": (res["t_primer_audio"] or t_texto) - t_fin_voz}
@@ -428,18 +525,28 @@ class Chat:
                   " | audio enviado {primer_audio_s:.2f} s]".format(**lat), flush=True)
             await res["fin"]
             self.turnos += 1
+            await asyncio.sleep(self.cola_s)               # que llegue el eco de la ultima frase
+            no_oidas = self.comprobar_eco(frases_turno)
             if self.log_csv is not None:
                 nuevo = not self.log_csv.exists()
                 with self.log_csv.open("a", newline="") as f:
                     w = csv.writer(f)
                     if nuevo:
-                        w.writerow(["hora", "duracion_frase_s", "tu", "robot", *lat.keys()])
+                        w.writerow(["hora", "duracion_frase_s", "tu", "robot", *lat.keys(),
+                                    "busqueda", "frases", "frases_no_oidas"])
                     w.writerow([datetime.now().isoformat(timespec="seconds"),
                                 f"{len(frase) / SR_VAD:.2f}", texto, res["texto"],
-                                *(f"{v:.3f}" for v in lat.values())])
-            await asyncio.sleep(self.cola_s)
+                                *(f"{v:.3f}" for v in lat.values()),
+                                res.get("busqueda") or "", len(frases_turno), no_oidas])
         except Exception as e:
-            print(f"  [!] error en el turno: {type(e).__name__}: {e}", flush=True)
+            print(f"  [!] error en el turno: {type(e).__name__}: {str(e)[:200]}", flush=True)
+            # que no se quede mudo: lo dice y vuelve a escuchar
+            try:
+                pcm = await loop.run_in_executor(None, self.voz.sintetizar, ERROR_HABLADO)
+                await self.pista.enqueue_pcm(pcm)
+                await asyncio.sleep(self.cola_s)
+            except Exception:
+                pass
         finally:
             self.empezar_a_escuchar()
 
@@ -453,6 +560,17 @@ async def hablar_respuesta(conv, voz: Voz, texto: str, encolar) -> dict:
     cola: asyncio.Queue = asyncio.Queue()
     res = {"t_primer_trozo": None, "t_primer_audio": None, "texto": ""}
     futuros = []
+
+    aviso = str((getattr(conv, "cfg_busqueda", None) or {}).get("aviso", "") or "")
+
+    async def al_buscar(consulta: str):
+        res["busqueda"] = consulta
+        print(f"       (buscando en internet: «{consulta}»)", flush=True)
+        if aviso:
+            await cola.put(aviso)
+
+    conv.al_buscar = al_buscar
+    res["busqueda"] = None
 
     async def productor():
         buf, todo = "", []
@@ -499,13 +617,14 @@ async def cmd_chat(cfg: dict, args) -> int:
     t = time.monotonic()
     oido = Oido(cfg["vad"], cfg["whisper"])
     voz = Voz(cfg["tts"])
-    print(f"  listo en {time.monotonic() - t:.1f} s")
+    print(f"  listo en {time.monotonic() - t:.1f} s ({oido.descripcion})")
 
     d = carpeta_run("chat")
     escribir_manifest(d, "chat", cfg, {"llm": conv.nombre()})
     conn, pista = await conectar(cfg)
     t_con = time.monotonic()
     chat = Chat(cfg, oido, voz, conv, pista, d / "turnos.csv")
+    vigilar_audio_robot(conn, d / "estado_audio_robot.log", t_con)
     conn.audio.add_track_callback(chat.al_recibir)
     conn.audio.switchAudioChannel(True)
     try:
@@ -528,12 +647,19 @@ async def cmd_chat(cfg: dict, args) -> int:
                 print("[x] Conexion WebRTC perdida.")
                 return 1
     finally:
+        # Guardar ANTES de desconectar: con Ctrl+C la tarea esta cancelada y el
+        # await de disconnect puede no volver (se perdia el micro, 2026-12-02).
+        try:
+            chat.guardar(d)
+        except Exception as e:
+            print(f"  [!] no he podido guardar el micro: {e}")
         try:
             conn.audio.switchAudioChannel(False)
         except Exception:
             pass
         await conn.disconnect()
-        print(f"\n{chat.turnos} turnos. Registro: {(d / 'turnos.csv').relative_to(RAIZ)}")
+        print(f"\n{chat.turnos} turnos. Registro: {(d / 'turnos.csv').relative_to(RAIZ)} "
+              f"(+ micro_16k.wav, frases_eco.json, estado_audio_robot.log)")
 
 
 # ===========================================================================
@@ -545,7 +671,7 @@ async def cmd_local(cfg: dict, args) -> int:
     t = time.monotonic()
     oido = Oido(cfg["vad"], cfg["whisper"])
     voz = Voz(cfg["tts"])
-    print(f"LLM {conv.nombre()}; modelos cargados en {time.monotonic() - t:.1f} s")
+    print(f"LLM {conv.nombre()}; {oido.descripcion}; modelos cargados en {time.monotonic() - t:.1f} s")
     x = leer_wav_mono16k(Path(args.wav))
     # se le pasa como si llegara en directo, con silencio detras para cerrar la frase
     x = np.concatenate([x, np.zeros(SR_VAD, np.float32)])
@@ -568,6 +694,114 @@ async def cmd_local(cfg: dict, args) -> int:
         pcm = np.frombuffer(b"".join(salida), dtype=np.int16)
         guardar_wav(Path(args.salida), pcm, SR_ROBOT, 2)
         print(f"Respuesta en {args.salida}")
+    return 0
+
+
+# ===========================================================================
+# diagnostico: ¿llega al altavoz lo que se encola? (sin persona)
+# ===========================================================================
+async def cmd_diagnostico(cfg: dict, args) -> int:
+    """Hace preguntas ESCRITAS (con busqueda si toca), las contesta por el
+    altavoz y graba el micro del robot a la vez. Por cada trozo de audio
+    encolado dice si el micro lo oyo, y mide los huecos en el envio de tramas
+    (recv de la pista) y los bloqueos del bucle asyncio."""
+    import av
+    from llm import Conversacion
+    conv = Conversacion(cfg["llm"])
+    voz = Voz(cfg["tts"])
+    conn, pista = await conectar(cfg)
+    t_con = time.monotonic()
+
+    # tramas enviadas: instante de cada recv
+    tramas: list[float] = []
+    recv_original = pista.recv
+
+    async def recv_medido():
+        fr = await recv_original()
+        tramas.append(time.monotonic())
+        return fr
+    pista.recv = recv_medido
+
+    # bucle bloqueado: un latido cada 20 ms
+    retrasos: list[tuple[float, float]] = []
+
+    async def latido():
+        while True:
+            t = time.monotonic()
+            await asyncio.sleep(0.02)
+            r = time.monotonic() - t - 0.02
+            if r > 0.1:
+                retrasos.append((t, r))
+
+    # micro
+    mic: list[np.ndarray] = []
+    t_mic0 = [None]
+    res_mic = av.AudioResampler(format="flt", layout="mono", rate=SR_VAD)
+
+    async def al_recibir(frame):
+        if t_mic0[0] is None:
+            t_mic0[0] = time.monotonic()
+        mic.extend(f.to_ndarray().reshape(-1).copy() for f in res_mic.resample(frame))
+
+    d = carpeta_run("diagnostico")
+    vigilar_audio_robot(conn, d / "estado_audio_robot.log", t_con)
+    conn.audio.add_track_callback(al_recibir)
+    conn.audio.switchAudioChannel(True)
+    tarea_latido = asyncio.get_running_loop().create_task(latido())
+    trozos: list[dict] = []
+    try:
+        await conv.calentar()
+        await asyncio.sleep(calentamiento_restante(pista, cfg, t_con) + 0.5)
+        for q in args.preguntas:
+            print(f"\nP: {q}", flush=True)
+
+            def encolar(pcm, q=q):
+                info = {"pregunta": q, "t_encolado": time.monotonic(),
+                        "dur": len(pcm) / 4 / SR_ROBOT, "cola_previa_s": None}
+                fu = pista.enqueue_pcm(pcm)
+                fu.add_done_callback(lambda _f, info=info: info.__setitem__("t_enviado", time.monotonic()))
+                trozos.append(info)
+                return fu
+            res = await hablar_respuesta(conv, voz, q, encolar)
+            await res["fin"]
+            print(f"R: {res['texto']}  (busqueda: {res.get('busqueda')})", flush=True)
+            await asyncio.sleep(2.0)
+    finally:
+        tarea_latido.cancel()
+        conn.audio.switchAudioChannel(False)
+        await conn.disconnect()
+
+    x = np.concatenate(mic).astype(np.float32) if mic else np.zeros(1, np.float32)
+    n = 320                                                  # 20 ms
+    env = np.array([np.sqrt(np.mean(x[i * n:(i + 1) * n] ** 2)) for i in range(len(x) // n)])
+    fondo = float(np.percentile(env, 20)) + 1e-9          # no la mediana: puede ser casi todo voz
+    print(f"\nfondo del micro rms {fondo * 32768:.0f}")
+    print("trozo | encolado -> enviado | dur | micro (dB sobre fondo, percentil 75 en su ventana)")
+    for k in trozos:
+        if "t_enviado" not in k:
+            print(f"  {k['pregunta'][:30]!r}: NO SE TERMINO DE ENVIAR")
+            continue
+        ini = k["t_enviado"] - k["dur"] + 0.38 - t_mic0[0]   # +0.38 s altavoz->micro (medido)
+        a, b = int(ini * 50), int((ini + k["dur"]) * 50)
+        seg = env[max(a, 0):max(b, 0)]
+        db = 20 * np.log10(np.percentile(seg, 75) / fondo) if len(seg) else float("nan")
+        k["db"] = db
+        print(f"  {k['pregunta'][:30]!r:34} {k['t_encolado'] - t_mic0[0]:6.1f} -> {k['t_enviado'] - t_mic0[0]:6.1f} s"
+              f" | {k['dur']:4.1f} s | {db:+5.1f} dB {'OIDO' if db > 6 else '<<< NO SE OYE'}")
+    t = np.array(tramas)
+    huecos = [(a - t_mic0[0], b - a) for a, b in zip(t[:-1], t[1:]) if b - a > 0.06]
+    print(f"\ntramas enviadas: {len(t)}; huecos > 60 ms entre tramas: {len(huecos)}")
+    for h in huecos[:15]:
+        print(f"  a los {h[0]:6.1f} s: {h[1] * 1000:.0f} ms sin enviar")
+    print(f"bucle asyncio bloqueado > 100 ms: {len(retrasos)} veces")
+    for t0, r in retrasos[:15]:
+        print(f"  a los {t0 - t_mic0[0]:6.1f} s: {r * 1000:.0f} ms")
+    guardar_wav(d / "micro_16k.wav", np.clip(x * 32767, -32768, 32767).astype(np.int16), SR_VAD, 1)
+    escribir_manifest(d, "diagnostico", {}, {
+        "trozos": [{k2: (float(v) if isinstance(v, (float, np.floating)) else v) for k2, v in k.items()}
+                   for k in trozos],
+        "huecos_tramas": huecos, "bloqueos_bucle": [(t0 - t_mic0[0], r) for t0, r in retrasos]})
+    print(f"WAV: {(d / 'micro_16k.wav').relative_to(RAIZ)}")
     return 0
 
 
@@ -615,14 +849,22 @@ def main(argv=None) -> int:
     ec = sub.add_parser("eco", help="mide el retardo altavoz->micro con pitidos (sin persona)")
     ec.add_argument("--pitidos", type=int, default=4)
     ec.add_argument("--cola", type=float, default=4.0)
+    ec.add_argument("--hueco", type=float, default=3.7, help="silencio entre pitidos (s)")
+    ec.add_argument("--ruido", default=None,
+                    help="relleno de los silencios: dBFS (p.ej. -60) o 'ceros' (por defecto, el del yaml)")
+    dg = sub.add_parser("diagnostico", help="preguntas escritas por el altavoz, grabando el micro")
+    dg.add_argument("preguntas", nargs="+")
     de = sub.add_parser("decir", help="escribes y el robot lo dice")
     de.add_argument("--llm", action="store_true", help="que conteste el LLM en vez de repetir")
     args = p.parse_args(argv)
 
     cargar_env()
     cfg = cargar_cfg(args.config)
+    if getattr(args, "ruido", None) is not None:
+        cfg["robot"]["ruido_fondo_dbfs"] = None if args.ruido == "ceros" else float(args.ruido)
     orden = {"altavoz": cmd_altavoz, "micro": cmd_micro, "chat": cmd_chat,
-             "local": cmd_local, "decir": cmd_decir, "eco": cmd_eco}[args.orden]
+             "local": cmd_local, "decir": cmd_decir, "eco": cmd_eco,
+             "diagnostico": cmd_diagnostico}[args.orden]
     try:
         return asyncio.run(orden(cfg, args)) or 0
     except KeyboardInterrupt:
