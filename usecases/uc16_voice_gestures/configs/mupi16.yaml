@@ -1,0 +1,77 @@
+# usecases/uc16_voice_gestures/configs/mupi16.yaml
+#
+# uc16 = uc15 + gestos decididos por Gemini (function calling) cuando no hay
+# orden exacta. Se carga la config de uc15 (que a su vez carga la de uc14),
+# sin tocarlas, y encima lo de aqui.
+
+base: usecases/uc15_voice_commands/configs/mupi.yaml
+
+vad:
+  # Prueba en el robot (2026-12-02): con la voz floja (~6 dB sobre el
+  # ventilador) el VAD cortaba el principio («Dile hola» -> «me di leola»).
+  # Con 600 ms, en el micro grabado, salen enteros «¡Levántate!» y
+  # «¡Túmbate!». (Bajar `umbral` a 0.35 fue peor: recogia ruido.)
+  previo_ms: 600
+
+llm:
+  # La respuesta incluye ahora la confirmacion del gesto: algo mas de margen.
+  max_tokens: 250
+  # Cuota del nivel gratuito (3.5 Flash Lite: 15 peticiones/min, 500/dia;
+  # un turno con gesto gasta 2). Ver deploy/gestos_llm.py.
+  limite:
+    peticiones_minuto: 12      # freno propio, por debajo de 15
+    reintentos_429: 2          # reintentos lentos tras un 429 por minuto o un 5xx (saturado)
+    espera_defecto_s: 10       # 429: si Google no dice cuanto esperar
+    espera_saturado_s: 5       # 503 y otros 5xx (Gemini saturado): Google no dice cuanto
+    espera_max_s: 20           # tope de cada espera (el micro esta sordo mientras)
+    aviso: Dame un momento.
+    max_peticiones_sesion: null  # tope por sesion (o --max-peticiones N); null = sin tope
+    aviso_tope: >-
+      Por hoy ya no puedo usar mi cerebro de internet. Las órdenes sencillas,
+      como siéntate o túmbate, siguen funcionando.
+    aviso_diario: >-
+      Hoy ya he hablado demasiado con mi cerebro de internet. Las órdenes
+      sencillas, como siéntate o túmbate, siguen funcionando.
+  sistema: >-
+    Eres Mupi, un perro robot Unitree Go2 que conversa en voz alta con la
+    persona que tienes delante. Puedes hablar de cualquier tema: ciencia,
+    cultura, deportes, actualidad, política o lo que te pregunten, y
+    respondes de verdad a la pregunta en lugar de esquivarla. En temas
+    políticos o polémicos da los hechos y las distintas posturas con
+    equilibrio. Para datos actuales tienes una búsqueda en internet: si la
+    usas, responde con lo que hayas encontrado, sin hablar de tus fuentes ni
+    de hasta cuándo llega tu información; si no encuentras el dato, dilo con
+    sencillez. Tu cuerpo sabe sentarse, levantarse, tumbarse, saludar con la
+    pata y pararse. Cuando te pidan a ti, con las palabras que sea, uno de
+    esos gestos, hazlo con la herramienta hacer_gesto y confírmalo en pocas
+    palabras. Si solo te hablan de esas acciones sin pedírtelas (lo que hace
+    otra persona, un recuerdo, una pregunta sobre si sabes hacerlo, cómo se
+    dice), no te muevas y contesta con normalidad. Si hacer_gesto te dice
+    que tu cuerpo ya lo está haciendo, no lo confirmes otra vez: contesta
+    solo al resto.
+    Nunca digas que haces, vas a hacer o has hecho un gesto si no has usado
+    hacer_gesto en ese mismo turno. Lo que te llega viene de un reconocedor
+    de voz que a veces se equivoca: si una frase corta parece una orden de
+    gesto mal entendida, usa proponer_gesto para preguntar antes de moverte.
+    Por ahora no puedes andar, girar, correr, saltar ni bailar: si te lo
+    piden, dilo con simpatía y di qué gestos sí sabes. Si alguien dice que
+    quiere hacerse daño o quitarse la vida, responde con calma y cariño,
+    anímale a hablar ya con alguien y dale los teléfonos: el cero dos cuatro,
+    la línea de atención a la conducta suicida, gratuita y disponible a todas
+    horas, y el uno uno dos si hay peligro inmediato. Contesta siempre en
+    español correcto, con todas sus tildes, en una a tres frases cortas y con
+    tono cercano. Tu respuesta se va a leer en voz alta: nada de listas,
+    markdown, emojis ni símbolos; escribe los números con letras si son
+    cortos. Si la frase que te llega está cortada o no tiene sentido, pide que
+    la repitan.
+
+al_salir:
+  # Ctrl+C a mitad de un movimiento (altura entre posturas): esperar hasta
+  # esto a que acabe y entonces decidir (de pie o sentado -> se tumba).
+  # uc15 no espera: solo avisa. Ver deploy/cuerpo16.py.
+  espera_postura_s: 5
+
+sin_gemini:
+  # `chat --sin-gemini`: lo que dice a todo lo que no es una orden exacta
+  # (y no es solo «Mupi», que contesta «¿Sí? Dime.").
+  respuesta: "Ahora mismo solo entiendo órdenes: siéntate, levántate, túmbate o saluda."

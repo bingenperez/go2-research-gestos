@@ -12,6 +12,12 @@ Grupo DANZ, Escuela Politécnica Superior, Mondragon Unibertsitatea.
 **Chat de voz con el robot (uc14)**: `./voz.sh build` (una vez) y `./voz.sh chat`.
 Ver [`usecases/uc14_voice_chat/README.md`](usecases/uc14_voice_chat/README.md).
 
+**Mupi obedece por voz (uc15 y uc16)**, con la misma imagen que uc14:
+`./usecases/uc15_voice_commands/mupi.sh chat` (órdenes exactas: siéntate,
+levántate, túmbate, hola Mupi, para) o `./usecases/uc16_voice_gestures/mupi16.sh chat`
+(además, peticiones dichas de cualquier forma; `--sin-gemini` para no gastar cuota).
+Ver [`uc15`](usecases/uc15_voice_commands/README.md) y [`uc16`](usecases/uc16_voice_gestures/README.md).
+
 ## Empezar
 
 **Nunca has usado esto**: [`docs/GUIA.md`](docs/GUIA.md)
@@ -71,6 +77,8 @@ sin instalar ROS, Python ni CUDA en tu máquina.
 | uc04_person_following | seguimiento de personas con YOLO | base montada |
 | uc00_plantilla | plantilla para crear el tuyo | lista |
 | uc14_voice_chat | chat de voz: le hablas y te contesta por su altavoz (WebRTC + Whisper + LLM + piper) | funciona en el robot |
+| uc15_voice_commands | chat de voz de uc14 + órdenes de postura exactas por voz (Sport Mode por WebRTC, vigilante de motores) | funciona en el robot |
+| uc16_voice_gestures | uc15 + gestos pedidos de cualquier forma (Gemini con function calling) y modo sin Gemini | funciona en el robot |
 
 ## Reglas
 
