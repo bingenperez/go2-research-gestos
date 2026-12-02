@@ -1,0 +1,57 @@
+# usecases/uc14_voice_chat/configs/voice_chat.yaml
+#
+# Chat de voz con el Go2: micro del robot -> VAD -> Whisper -> LLM -> TTS ->
+# altavoz del robot. Todo por UNA conexion WebRTC (unitree_webrtc_connect).
+# Las claves (LLM y UNITREE_AES_128_KEY) NO van aqui: van en .env (no se sube).
+
+robot:
+  ip: 192.168.123.161          # placa principal por Ethernet (env/go2_net.sh)
+  # Silencio que se manda al conectar: el robot descarta los primeros ~8 s de
+  # un audio nuevo (issue #28 de la libreria). Solo una vez por conexion.
+  calentamiento_s: 9.0
+
+vad:                           # silero-vad, trozos de 32 ms a 16 kHz
+  umbral: 0.5                  # probabilidad de voz para empezar frase
+  silencio_fin_ms: 500         # silencio que cierra la frase (menos = antes contesta, mas = corta pausas)
+  min_voz_ms: 250              # frases mas cortas se ignoran (golpes, toses)
+  max_frase_s: 15.0
+  previo_ms: 300               # audio que se guarda de antes de detectar voz
+
+whisper:                       # faster-whisper; modelo dentro de la imagen
+  modelo: small                # tiny/base/small; small es el equilibrio en CPU
+  dispositivo: cpu             # Docker de este PC no tiene runtime NVIDIA
+  tipo: int8
+  hilos: 8
+  idioma: es
+  beam: 1                      # 1 = rapido; 5 = algo mejor y mas lento
+
+llm:
+  # gemini | anthropic | auto (auto: el que tenga clave en .env, Gemini primero)
+  proveedor: auto
+  modelo_gemini: gemini-3.5-flash-lite   # 2.5-flash ya no se da a usuarios nuevos (dic 2026)
+  modelo_anthropic: claude-haiku-5-5
+  pensar_gemini: minimal       # thinking_level: minimal|low|medium|high (minimal: ~0.5 s frente a ~1.8 s)
+  max_tokens: 200
+  historial_turnos: 8          # turnos de conversacion que recuerda
+  # Con tildes: el modelo copia el estilo del prompt, y sin tildes piper
+  # acentua mal ("politica"). Probado el 2026-12-02.
+  sistema: >-
+    Eres un perro robot Unitree Go2 del grupo DANZ de Mondragon Unibertsitatea
+    y hablas con la persona que tienes delante. Contesta siempre en español
+    correcto, con todas sus tildes, en una a tres frases cortas y con tono
+    cercano. Tu respuesta se va a leer en voz alta: nada de listas, markdown,
+    emojis ni símbolos; escribe los números con letras si son cortos. Si la
+    frase que te llega está cortada o no tiene sentido, pide que la repitan.
+    Si te preguntan por algo que no sabes o por noticias recientes, dilo con
+    naturalidad en vez de inventar.
+
+tts:                           # piper, voz dentro de la imagen
+  voz: /opt/voz/piper/es_ES-davefx-medium.onnx
+  velocidad: 1.0               # >1 mas lento (length_scale de piper)
+  volumen: 1.0                 # ganancia sobre la voz (0-2)
+
+eco:
+  # Tras mandar la ultima muestra al robot, el micro sigue sordo este tiempo:
+  # cubre el retardo del audio en red y en el altavoz. Si se oye a si mismo,
+  # subelo; si corta tu primera palabra, bajalo.
+  cola_s: 0.8
