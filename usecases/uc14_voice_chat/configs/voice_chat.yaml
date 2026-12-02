@@ -1,0 +1,86 @@
+# usecases/uc14_voice_chat/configs/voice_chat.yaml
+#
+# Chat de voz con el Go2: micro del robot -> VAD -> Whisper -> LLM -> TTS ->
+# altavoz del robot. Todo por UNA conexion WebRTC (unitree_webrtc_connect).
+# Las claves (LLM y UNITREE_AES_128_KEY) NO van aqui: van en .env (no se sube).
+
+robot:
+  ip: 192.168.123.161          # placa principal por Ethernet (env/go2_net.sh)
+  # Silencio que se manda al conectar: el robot descarta los primeros ~8 s de
+  # un audio nuevo (issue #28 de la libreria). Solo una vez por conexion.
+  calentamiento_s: 9.0
+  # Relleno de los silencios hacia el altavoz (dBFS rms). Precaucion, no
+  # arreglo demostrado (ver deploy/pista.py). null = ceros (lo de la libreria).
+  ruido_fondo_dbfs: -60
+
+vad:                           # silero-vad, trozos de 32 ms a 16 kHz
+  umbral: 0.5                  # probabilidad de voz para empezar frase
+  silencio_fin_ms: 500         # silencio que cierra la frase (menos = antes contesta, mas = corta pausas)
+  min_voz_ms: 250              # frases mas cortas se ignoran (golpes, toses)
+  max_frase_s: 15.0
+  previo_ms: 300               # audio que se guarda de antes de detectar voz
+
+whisper:                       # faster-whisper; modelo dentro de la imagen
+  modelo: small                # tiny/base/small; small es el equilibrio en CPU
+  dispositivo: auto            # auto = cuda si el contenedor ve la GPU, si no cpu
+  tipo: auto                   # auto = float16 en cuda, int8 en cpu
+  hilos: 8
+  idioma: es
+  beam: 1                      # 1 = rapido; 5 = algo mejor y mas lento
+
+llm:
+  # gemini | anthropic | auto (auto: el que tenga clave en .env, Gemini primero)
+  proveedor: auto
+  modelo_gemini: gemini-3.5-flash-lite   # 2.5-flash ya no se da a usuarios nuevos (dic 2026)
+  modelo_anthropic: claude-haiku-5-5
+  pensar_gemini: minimal       # thinking_level: minimal|low|medium|high (minimal: ~0.5 s frente a ~1.8 s)
+  max_tokens: 200
+  historial_turnos: 8          # turnos de conversacion que recuerda
+  reintentos: 2                # si el LLM falla antes de decir nada (503 de Gemini...)
+  busqueda:                    # solo Gemini: el modelo decide cuando buscar
+    activa: true
+    # libreria ddgs (sin clave, no oficial): todas las fuentes a la vez y se
+    # junta lo que llegue en espera_s (cada motor falla segun la consulta)
+    # ("google" no existe en ddgs 9.16.1 de la imagen: caia en "auto", ~4 s)
+    fuentes: [[news, duckduckgo], [text, yahoo], [news, yahoo], [text, brave], [text, duckduckgo]]
+    region: es-es
+    max_resultados: 4          # por fuente
+    max_total: 8
+    timeout_s: 3
+    espera_s: 2.5
+    aviso: Un momento, que lo miro.   # se dice mientras busca ("" = nada)
+  # Con tildes: el modelo copia el estilo del prompt, y sin tildes piper
+  # acentua mal ("politica"). Sin limitar temas: es un chat general.
+  sistema: >-
+    Eres un perro robot Unitree Go2 que conversa en voz alta con la persona
+    que tienes delante. Puedes hablar de cualquier tema: ciencia, cultura,
+    deportes, actualidad, política o lo que te pregunten, y respondes de
+    verdad a la pregunta en lugar de esquivarla. En temas políticos o
+    polémicos da los hechos y las distintas posturas con equilibrio. Para
+    datos actuales tienes una búsqueda en internet: si la usas, responde con
+    lo que hayas encontrado, sin hablar de tus fuentes ni de hasta cuándo llega
+    tu información; si no encuentras el dato, dilo con sencillez. Si alguien
+    dice que quiere hacerse daño o quitarse la vida, responde con calma y
+    cariño, anímale a hablar ya con alguien y dale los teléfonos: el cero dos
+    cuatro, la línea de atención a la conducta suicida, gratuita y disponible
+    a todas horas, y el uno uno dos si hay peligro inmediato. Contesta siempre
+    en español correcto, con todas sus tildes, en una a tres frases cortas y
+    con tono cercano. Tu respuesta se va a leer en voz alta: nada de listas,
+    markdown, emojis ni símbolos; escribe los números con letras si son
+    cortos. Si la frase que te llega está cortada o no tiene sentido, pide que
+    la repitan.
+
+tts:                           # piper, voz dentro de la imagen
+  voz: /opt/voz/piper/es_ES-davefx-medium.onnx
+  velocidad: 1.0               # >1 mas lento (length_scale de piper)
+  volumen: 1.0                 # ganancia sobre la voz (0-2)
+
+eco:
+  # Tras mandar la ultima muestra al robot, el micro sigue sordo este tiempo:
+  # cubre el retardo del audio en red y en el altavoz. Si se oye a si mismo,
+  # subelo; si corta tu primera palabra, bajalo.
+  cola_s: 0.8
+  # Tras cada respuesta se mira en el micro del robot si cada frase sono de
+  # verdad (a ratos el robot ignora el audio ~30 s, 2026-12-02). Medido: si
+  # suena +9..+19 dB sobre el fondo; si no, ~+0..+1 dB.
+  umbral_oido_db: 6.0

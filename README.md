@@ -9,6 +9,9 @@
 Infraestructura de investigación sobre el Unitree Go2 EDU.
 Grupo DANZ, Escuela Politécnica Superior, Mondragon Unibertsitatea.
 
+**Chat de voz con el robot (uc14)**: `./voz.sh build` (una vez) y `./voz.sh chat`.
+Ver [`usecases/uc14_voice_chat/README.md`](usecases/uc14_voice_chat/README.md).
+
 ## Empezar
 
 **Nunca has usado esto**: [`docs/GUIA.md`](docs/GUIA.md)
@@ -67,6 +70,7 @@ sin instalar ROS, Python ni CUDA en tu máquina.
 | uc03_energy_aware | coste de transporte y selección de marcha | siguiente |
 | uc04_person_following | seguimiento de personas con YOLO | base montada |
 | uc00_plantilla | plantilla para crear el tuyo | lista |
+| uc14_voice_chat | chat de voz: le hablas y te contesta por su altavoz (WebRTC + Whisper + LLM + piper) | funciona en el robot |
 
 ## Reglas
 

@@ -1,0 +1,87 @@
+# docker/Dockerfile.voz
+#
+# Imagen de uc14 (chat de voz con el Go2) = imagen de go2-research-gestos tal
+# cual + una capa con lo de audio. NO cambia la imagen de gestos: uc13 y uc10
+# siguen usando la suya.
+#
+#   - unitree_webrtc_connect: microfono y altavoz del robot por WebRTC (el SDK
+#     oficial/DDS no da el microfono). Con --no-deps: pide opencv-python, que
+#     pisaria el OpenCV de la imagen (lo mismo que pasaba con mediapipe).
+#     Sus dependencias se instalan a mano (solo las que importa al cargarse).
+#   - faster-whisper: transcripcion (GPU si el contenedor la ve, si no CPU).
+#   - silero-vad: deteccion de voz (usa el torch CPU que ya trae la base).
+#   - piper-tts: voz en espanol, local y rapida. Voz es_ES descargada aqui.
+#   - google-genai y anthropic: el LLM (el que tenga clave en .env).
+#   - ddgs: busqueda en internet gratis cuando el LLM la pide.
+#   - cuBLAS 12 y cuDNN 9: Whisper en la GPU si el contenedor la ve.
+#
+# Modelos (whisper y voz de piper) dentro de la imagen en /opt/voz: arrancar
+# no descarga nada y funciona sin internet salvo el LLM.
+#
+# Construir:  ./voz.sh build
+
+ARG BASE_IMAGE=ghcr.io/bingenperez/go2-research-gestos:latest
+FROM ${BASE_IMAGE}
+
+LABEL org.opencontainers.image.title="go2-research-gestos-voz"
+LABEL org.opencontainers.image.description="go2-research-gestos + WebRTC (audio), faster-whisper, silero-vad y piper para uc14"
+
+USER root
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libportaudio2 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Lo que unitree_webrtc_connect importa al cargarse (pyaudio, flask-socketio y
+# opencv-python solo los usan sus ejemplos).
+RUN pip3 install --no-cache-dir \
+        "aiortc==1.14.0" \
+        pycryptodome \
+        requests \
+        curl_cffi \
+        wasmtime \
+        lz4 \
+        packaging \
+        pydub \
+    && pip3 install --no-cache-dir --no-deps "unitree_webrtc_connect==2.3.0"
+
+RUN pip3 install --no-cache-dir \
+        "faster-whisper==1.2.1" \
+        "silero-vad==6.3" \
+        "piper-tts==1.8.0" \
+        "google-genai==2.33.0" \
+        "anthropic==2.16.0" \
+    && ! pip3 list 2>/dev/null | grep -qiE '^opencv-(contrib-)?python-headless ' \
+    && python3 -c "import cv2, unitree_webrtc_connect, faster_whisper, silero_vad, piper; print('cv2', cv2.__version__, 'ok')"
+
+# Modelos. HF_HOME en /opt/voz para que el usuario del anfitrion (uid distinto)
+# los lea sin escribir en el repo.
+ENV HF_HOME=/opt/voz/hf
+ARG WHISPER_MODELO=small
+ARG VOZ=es_ES-davefx-medium
+RUN mkdir -p /opt/voz/piper \
+    && python3 -c "from faster_whisper import WhisperModel; WhisperModel('${WHISPER_MODELO}', device='cpu', compute_type='int8')" \
+    && python3 -m piper.download_voices --download-dir /opt/voz/piper ${VOZ} \
+    && python3 -c "from silero_vad import load_silero_vad; load_silero_vad(onnx=True)" \
+    && chmod -R a+rX /opt/voz
+
+# Whisper en la GPU (opcional). ctranslate2 4.9.1 abre libcublas.so.12 al
+# usar CUDA y faster-whisper pide cuDNN 9: se meten como paquetes pip de NVIDIA
+# (~1.5 GB). Sin GPU no se cargan y todo sigue en CPU. Para que el contenedor
+# vea la GPU, el anfitrion necesita nvidia-container-toolkit (README de uc14).
+RUN pip3 install --no-cache-dir \
+        "nvidia-cublas-cu12==12.9.3.13" \
+        "nvidia-cudnn-cu12==9.28.1.4"
+ENV LD_LIBRARY_PATH=/usr/local/lib/python3.10/dist-packages/nvidia/cublas/lib:/usr/local/lib/python3.10/dist-packages/nvidia/cudnn/lib
+
+# Busqueda en internet para el LLM (DuckDuckGo y otros, sin clave, no oficial).
+RUN pip3 install --no-cache-dir "ddgs==9.16.1" \
+    && python3 -c "import ddgs, cv2; print('ddgs ok, cv2', cv2.__version__)"
+
+RUN { echo; echo "Capa voz (uc14):"; \
+      pip3 list 2>/dev/null | grep -iE '^(unitree.webrtc.connect|aiortc|av|faster.whisper|ctranslate2|silero.vad|piper.tts|google.genai|anthropic|nvidia.cublas.cu12|nvidia.cudnn.cu12|ddgs) ' | sed 's/^/  /'; \
+      echo "  whisper ${WHISPER_MODELO}, voz ${VOZ}"; \
+    } >> /opt/go2/VERSIONS.txt
+
+ENV GO2_ROOT=/workspace \
+    PYTHONPATH=/workspace/src
+WORKDIR /workspace
