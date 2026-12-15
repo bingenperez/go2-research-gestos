@@ -1,0 +1,26 @@
+# tools/acrobacias.yaml — parámetros de deploy/acrobacias.py
+# (regla 1 del README: nada cableado en el código).
+
+# Postura por body_height (rt/sportmodestate). Mismos rangos que uc13
+# (configs/gesture_follow.yaml, medidos 2026-11-17: de pie 0.311-0.320 m;
+# mode es 0 en todas las posturas con el servicio mcf, no sirve).
+de_pie_m: [0.28, 0.36]
+# Además de la altura, de pie exige el cuerpo casi recto (IMU de sportmodestate).
+# Volcado o caído de lado da ángulos mucho mayores.
+max_inclinacion_de_pie_rad: 0.35
+
+# Batería (rt/lowstate, bms_state.soc). Por debajo NO se manda nada.
+# El script nunca acepta menos de 50 aunque aquí ponga menos (SAFETY.md).
+bateria_min_pct: 50
+
+# Lectura del estado
+espera_estado_s: 3.0        # tiempo máximo para recibir el primer mensaje
+estado_max_edad_s: 0.5      # un estado más viejo que esto no vale
+
+# Envío
+timeout_balance_s: 2.0      # SportClient.SetTimeout para BalanceStand y StopMove
+timeout_acrobacia_s: 10.0   # para la acrobacia (no sabemos si responde al
+                            # aceptar o al terminar; 3104 != "no lo ha hecho")
+espera_balance_s: 2.0       # tras BalanceStand, antes de la acrobacia
+observar_despues_s: 5.0     # muestreo del estado tras la respuesta
+periodo_muestreo_s: 0.02    # ~50 Hz
