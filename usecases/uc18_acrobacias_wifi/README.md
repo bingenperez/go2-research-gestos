@@ -159,20 +159,10 @@ docker run --rm --network none -v "$PWD":/workspace:ro -w /workspace \
 
 ## Vídeos (11 de diciembre de 2026)
 
-- **Frontflip** (voltereta hacia delante): [frontflip.mp4](https://github.com/bingenperez/go2-research-gestos/releases/download/acrobacias-2026-12-11/frontflip.mp4)
+Sin audio, con el logo de Mondragon Unibertsitatea en la esquina inferior derecha.
 
-
-https://github.com/user-attachments/assets/4f569f32-a66b-4caf-a3a1-8216e4d18c66
-
-
-- 
-- **Backflip** (salto hacia atrás): [backflip.mp4](https://github.com/bingenperez/go2-research-gestos/releases/download/acrobacias-2026-12-11/backflip.mp4)
-
-
-https://github.com/user-attachments/assets/4b84120c-9b93-4bb7-b511-40ecad467605
-
-
-- 
+- **Frontflip** (voltereta hacia delante, desde el segundo 17): [MondragonUnibertsitatea_frontflip_2026-12-11.mp4](https://github.com/bingenperez/go2-research-gestos/releases/download/acrobacias-2026-12-11/MondragonUnibertsitatea_frontflip_2026-12-11.mp4)
+- **Backflip** (salto hacia atrás): [MondragonUnibertsitatea_backflip_2026-12-11.mp4](https://github.com/bingenperez/go2-research-gestos/releases/download/acrobacias-2026-12-11/MondragonUnibertsitatea_backflip_2026-12-11.mp4)
 
 Están en la [release acrobacias-2026-12-11](https://github.com/bingenperez/go2-research-gestos/releases/tag/acrobacias-2026-12-11),
 no en el repo, para no engordar el historial de git.
