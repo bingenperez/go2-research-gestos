@@ -146,3 +146,13 @@ docker run --rm --network none -v "$PWD":/workspace:ro -w /workspace \
     -e PYTHONDONTWRITEBYTECODE=1 ghcr.io/isoto-mondragon/go2-workspace:latest \
     python3 usecases/uc18_acrobacias_wifi/tests/test_uc18.py
 ```
+
+---
+
+## Vídeos (11 de diciembre de 2026)
+
+- **Frontflip** (voltereta hacia delante): [frontflip.mp4](https://github.com/bingenperez/go2-research-gestos/releases/download/acrobacias-2026-12-11/frontflip.mp4)
+- **Backflip** (salto hacia atrás): [backflip.mp4](https://github.com/bingenperez/go2-research-gestos/releases/download/acrobacias-2026-12-11/backflip.mp4)
+
+Están en la [release acrobacias-2026-12-11](https://github.com/bingenperez/go2-research-gestos/releases/tag/acrobacias-2026-12-11),
+no en el repo, para no engordar el historial de git.
