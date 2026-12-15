@@ -1,3 +1,11 @@
+
+
+https://github.com/user-attachments/assets/82c0d5ef-76e4-444c-8b71-ec1feffca7b4
+
+
+
+https://github.com/user-attachments/assets/56a08ace-ec83-46fe-a1d6-263b7120e525
+
 # uc18 — Acrobacias por WiFi (frontflip y backflip)
 
 Lanza las acrobacias del Go2 **por WiFi** (sin cable). Solo dos acrobacias:
@@ -152,7 +160,19 @@ docker run --rm --network none -v "$PWD":/workspace:ro -w /workspace \
 ## Vídeos (11 de diciembre de 2026)
 
 - **Frontflip** (voltereta hacia delante): [frontflip.mp4](https://github.com/bingenperez/go2-research-gestos/releases/download/acrobacias-2026-12-11/frontflip.mp4)
+
+
+https://github.com/user-attachments/assets/4f569f32-a66b-4caf-a3a1-8216e4d18c66
+
+
+- 
 - **Backflip** (salto hacia atrás): [backflip.mp4](https://github.com/bingenperez/go2-research-gestos/releases/download/acrobacias-2026-12-11/backflip.mp4)
+
+
+https://github.com/user-attachments/assets/4b84120c-9b93-4bb7-b511-40ecad467605
+
+
+- 
 
 Están en la [release acrobacias-2026-12-11](https://github.com/bingenperez/go2-research-gestos/releases/tag/acrobacias-2026-12-11),
 no en el repo, para no engordar el historial de git.
