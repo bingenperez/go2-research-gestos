@@ -21,6 +21,13 @@ acciones:
   timeout_sit_s: 6.0
   timeout_standdown_s: 5.0
 
+conexion_wifi:
+  # Solo con --conexion wifi (WebRTC por WiFi). La IP del Go2 en TU red WiFi
+  # (no la 192.168.123.161 del cable). null = usar --ip o UNITREE_ROBOT_IP.
+  ip: null
+  timeout_conexion_s: 30.0
+  timeout_orden_s: 10.0
+
 seguridad:
   # Sin rt/sportmodestate durante este tiempo el estado es DESCONOCIDO y no se
   # ejecuta ninguna orden.

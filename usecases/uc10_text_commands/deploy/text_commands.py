@@ -67,6 +67,7 @@ import csv          # noqa: E402
 import json         # noqa: E402
 import signal       # noqa: E402
 import sys          # noqa: E402
+import threading    # noqa: E402
 import time         # noqa: E402
 import unicodedata  # noqa: E402
 from collections import Counter  # noqa: E402
@@ -84,6 +85,7 @@ from go2core.logging.run import git_dirty, git_sha      # noqa: E402
 # MediaPipe.
 sys.path.insert(0, str(paths.USECASES / "uc09_gesture_control" / "deploy"))
 import gesture_control as uc09  # noqa: E402
+from wifi import Conexion, SalidaWebRTC  # noqa: E402  (mismo directorio, sin DDS)
 
 UC = Path(__file__).resolve().parents[1]
 
@@ -213,6 +215,57 @@ class SalidaNula:
             raise ValueError(f"accion no permitida en uc10: {nombre}")
         print(f"  [DRY RUN] haria: SportClient.{nombre}()")
         return 0
+
+
+class EstadoWebRTC:
+    """rt/lf/sportmodestate por WiFi (WebRTC). Misma interfaz que EstadoPostura.
+
+    Lo llama la libreria desde el hilo de la conexion: por eso el lock.
+    """
+
+    def __init__(self, cfg: dict, max_edad_s: float) -> None:
+        self.cfg = cfg
+        self.max_edad_s = max_edad_s
+        self._lock = threading.Lock()
+        self.mode: int | None = None
+        self.altura: float | None = None
+        self.progreso: float | None = None
+        self._t = 0.0
+        self.n = 0
+
+    def _on(self, msg) -> None:
+        d = msg.get("data", msg) if isinstance(msg, dict) else None
+        if not isinstance(d, dict) or d.get("body_height") is None:
+            return
+        with self._lock:
+            self.mode = None if d.get("mode") is None else int(d["mode"])
+            self.altura = float(d["body_height"])
+            self.progreso = float(d.get("progress") or 0.0)
+            self._t = time.monotonic()
+            self.n += 1
+
+    def leer(self) -> tuple[int | None, float | None, float]:
+        with self._lock:
+            edad = time.monotonic() - self._t if self._t else float("inf")
+            return self.mode, self.altura, edad
+
+    def estado(self) -> str:
+        mode, altura, edad = self.leer()
+        if mode is None or altura is None or edad > self.max_edad_s:
+            return DESCONOCIDO
+        return clasificar_postura(mode, altura, self.cfg)
+
+    def datos_frescos(self) -> bool:
+        _, altura, edad = self.leer()
+        return altura is not None and edad <= self.max_edad_s
+
+    def esperar_primero(self, timeout: float) -> bool:
+        fin = time.monotonic() + timeout
+        while time.monotonic() < fin:
+            if self.n > 0:
+                return True
+            time.sleep(0.05)
+        return False
 
 
 class Abortar(Exception):
@@ -520,7 +573,13 @@ def main() -> int:
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--mode", choices=["real"], default="real",
                    help="solo robot real: unitree_mujoco no emula Sport Mode")
-    p.add_argument("--iface", default=None)
+    p.add_argument("--iface", default=None, help="cable: interfaz Ethernet")
+    p.add_argument("--conexion", choices=["cable", "wifi"], default="cable",
+                   help="cable: DDS por Ethernet (por defecto). wifi: WebRTC por WiFi")
+    p.add_argument("--red", choices=["sta", "ap"], default="sta",
+                   help="wifi: sta = robot en tu WiFi; ap = PC en la WiFi propia del robot (192.168.12.1)")
+    p.add_argument("--ip", default=None,
+                   help="wifi: IP del Go2 en tu red WiFi (o UNITREE_ROBOT_IP)")
     p.add_argument("--config", default=str(UC / "configs" / "text_commands.yaml"))
     p.add_argument("--dry-run", action="store_true",
                    help="no crea SportClient: imprime lo que haria y simula el estado")
@@ -536,18 +595,38 @@ def main() -> int:
     domain = paths.domain() if paths.domain() is not None else dds["domain_id"]
     acc, ce = cfg["acciones"], cfg["estado_robot"]
 
+    wifi = args.conexion == "wifi" and not args.dry_run
+    max_edad = float(cfg["seguridad"]["estado_max_edad_s"])
+    bucle = None
+
     print("uc10 — ordenes escritas")
-    print(f"  modo    : {args.mode} (domain {domain}, {iface})")
+    if wifi:
+        ip = ("192.168.12.1" if args.red == "ap" else
+              args.ip or os.environ.get("UNITREE_ROBOT_IP") or cfg.get("conexion_wifi", {}).get("ip"))
+        if not ip:
+            print("ERROR: con --conexion wifi hace falta la IP del robot: --ip <IP> "
+                  "(o UNITREE_ROBOT_IP, o conexion_wifi.ip en el yaml)")
+            return 2
+        print(f"  modo    : {args.mode} por WiFi (WebRTC, robot {ip})")
+    else:
+        print(f"  modo    : {args.mode} (domain {domain}, {iface})")
     if args.dry_run:
         print("  DRY RUN: no se crea SportClient ni se envia nada; estado simulado")
     print()
 
     if args.dry_run and not args.estado:
         estado = uc09.EstadoSimulado(ce.get("simulado_inicial", TUMBADO))
+    elif wifi:
+        wc = cfg.get("conexion_wifi", {})
+        bucle = Conexion(ip, os.environ.get("UNITREE_AES_128_KEY") or None,
+                         float(wc.get("timeout_conexion_s", 30.0)), red=args.red)
+        bucle.conectar()
+        estado = EstadoWebRTC(ce, max_edad)
+        bucle.suscribir_estado(estado)
     else:
         from unitree_sdk2py.core.channel import ChannelFactoryInitialize
         ChannelFactoryInitialize(domain, iface)
-        estado = EstadoPostura(ce, float(cfg["seguridad"]["estado_max_edad_s"]))
+        estado = EstadoPostura(ce, max_edad)
 
     if args.estado:
         print("Pon el robot de pie, SENTADO y tumbado con el mando.")
@@ -577,7 +656,13 @@ def main() -> int:
     postura_final = ""
 
     try:
-        salida = SalidaNula() if args.dry_run else SalidaRobot()
+        if args.dry_run:
+            salida = SalidaNula()
+        elif bucle is not None:
+            salida = SalidaWebRTC(bucle, float(cfg.get("conexion_wifi", {})
+                                                  .get("timeout_orden_s", 10.0)))
+        else:
+            salida = SalidaRobot()
         robot = Robot(salida, estado, acc, ce)
         print(f"salida: {salida.nombre}")
         print(f"estado inicial: {robot.postura()}\n")
@@ -657,6 +742,8 @@ def main() -> int:
                 print(f"  [!] fallo en el cierre: {e}. USA EL MANDO: L2+B")
         else:
             print("\n>>> no se ha llegado a crear la salida: no se ha enviado nada")
+        if bucle is not None:
+            bucle.cerrar()
         signal.signal(signal.SIGINT, signal.default_int_handler)
 
     dur = time.monotonic() - t0
@@ -679,6 +766,7 @@ def main() -> int:
             "git_sha": sha,
             "git": {"sha": git_sha(short=False), "dirty": git_dirty()},
             "modo": args.mode,
+            "conexion": "wifi" if bucle is not None else ("dry-run" if args.dry_run else "cable"),
             "dry_run": args.dry_run,
             "config": cfg,
             "duracion_s": round(dur, 1),
