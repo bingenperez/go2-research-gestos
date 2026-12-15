@@ -1,10 +1,14 @@
 
 
-https://github.com/user-attachments/assets/82c0d5ef-76e4-444c-8b71-ec1feffca7b4
+
+
+https://github.com/user-attachments/assets/049740c0-729a-4024-a58c-9613bf67d2a1
 
 
 
-https://github.com/user-attachments/assets/56a08ace-ec83-46fe-a1d6-263b7120e525
+https://github.com/user-attachments/assets/5ff1deb5-3fef-45c3-9f51-f3847b8943c7
+
+
 
 # uc18 — Acrobacias por WiFi (frontflip y backflip)
 
@@ -162,14 +166,20 @@ docker run --rm --network none -v "$PWD":/workspace:ro -w /workspace \
 - **Frontflip** (voltereta hacia delante): [frontflip.mp4](https://github.com/bingenperez/go2-research-gestos/releases/download/acrobacias-2026-12-11/frontflip.mp4)
 
 
-https://github.com/user-attachments/assets/4f569f32-a66b-4caf-a3a1-8216e4d18c66
+
+
+https://github.com/user-attachments/assets/13ba373f-2f12-4642-add3-125d0f60429c
+
 
 
 - 
 - **Backflip** (salto hacia atrás): [backflip.mp4](https://github.com/bingenperez/go2-research-gestos/releases/download/acrobacias-2026-12-11/backflip.mp4)
 
 
-https://github.com/user-attachments/assets/4b84120c-9b93-4bb7-b511-40ecad467605
+
+
+https://github.com/user-attachments/assets/a2d50de5-4d89-4a3c-a515-648057642eff
+
 
 
 - 
